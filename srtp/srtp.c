@@ -1856,17 +1856,23 @@ static srtp_err_status_t srtp_process_header_encryption(
         /* RFC 5285, section 4.2. One-Byte Header */
         while (xtn_hdr_data < xtn_hdr_end) {
             uint8_t xid = (*xtn_hdr_data & 0xf0) >> 4;
+
+            if (xid == 0) {
+                /* ID 0 is one padding byte. The low nibble is not a length. */
+                xtn_hdr_data++;
+                continue;
+            }
+            if (xid == 15) {
+                /* ID 15 ends parsing. Its length is ignored. */
+                break;
+            }
+
             size_t xlen = (*xtn_hdr_data & 0x0f) + 1;
             size_t xlen_with_header = 1 + xlen;
             xtn_hdr_data++;
 
             if (xtn_hdr_data + xlen > xtn_hdr_end) {
                 return srtp_err_status_parse_err;
-            }
-
-            if (xid == 15) {
-                /* found header 15, stop further processing */
-                break;
             }
 
             status = srtp_cipher_output(session_keys->rtp_xtn_hdr_cipher,
@@ -1885,17 +1891,19 @@ static srtp_err_status_t srtp_process_header_encryption(
             } else {
                 xtn_hdr_data += xlen;
             }
-
-            /* skip padding bytes */
-            while (xtn_hdr_data < xtn_hdr_end && *xtn_hdr_data == 0) {
-                xtn_hdr_data++;
-            }
         }
     } else if ((ntohs(xtn_hdr->profile_specific) & 0xfff0) ==
                xtn_hdr_two_byte_profile) {
         /* RFC 5285, section 4.3. Two-Byte Header */
         while (xtn_hdr_data + 1 < xtn_hdr_end) {
             uint8_t xid = *xtn_hdr_data;
+
+            if (xid == 0) {
+                /* ID 0 and the following byte are padding, not a length. */
+                xtn_hdr_data += 2;
+                continue;
+            }
+
             size_t xlen = *(xtn_hdr_data + 1);
             size_t xlen_with_header = 2 + xlen;
             xtn_hdr_data += 2;
@@ -1919,11 +1927,6 @@ static srtp_err_status_t srtp_process_header_encryption(
                 }
             } else {
                 xtn_hdr_data += xlen;
-            }
-
-            /* skip padding bytes. */
-            while (xtn_hdr_data < xtn_hdr_end && *xtn_hdr_data == 0) {
-                xtn_hdr_data++;
             }
         }
     } else {

@@ -93,6 +93,8 @@ srtp_err_status_t srtp_validate_gcm_cryptex(void);
 
 srtp_err_status_t srtp_validate_encrypted_extensions_headers(void);
 
+srtp_err_status_t srtp_validate_encrypted_extension_padding(void);
+
 #ifdef HAVE_GCM
 srtp_err_status_t srtp_validate_encrypted_extensions_headers_gcm(void);
 #endif
@@ -786,6 +788,14 @@ int main(int argc, char *argv[])
                "reference packet with encrypted extensions headers\n");
         if (srtp_validate_encrypted_extensions_headers() ==
             srtp_err_status_ok) {
+            printf("passed\n\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing encrypted extension header padding\n");
+        if (srtp_validate_encrypted_extension_padding() == srtp_err_status_ok) {
             printf("passed\n\n");
         } else {
             printf("failed\n");
@@ -4306,6 +4316,98 @@ srtp_err_status_t srtp_test_rtcp_gcm_unprotect_not_in_place(void)
 }
 
 #endif
+
+/*
+ * RFC 5285 padding around an encrypted header element.
+ * One-byte: ID 0 bytes (including a non-zero low nibble) and a final ID 15
+ * whose length does not fit. Two-byte: ID 0 followed by a non-zero byte.
+ * Padding stays in the clear and does not shift the keystream of the
+ * encrypted element. ID 15 stops parsing instead of failing the packet.
+ */
+srtp_err_status_t srtp_validate_encrypted_extension_padding(void)
+{
+    uint8_t test_key_ext_headers[30] = { 0xe1, 0xf9, 0x7a, 0x0d, 0x3e, 0x01,
+                                         0x8b, 0xe0, 0xd6, 0x4f, 0xa3, 0x2c,
+                                         0x06, 0xde, 0x41, 0x39, 0x0e, 0xc6,
+                                         0x75, 0xad, 0x49, 0x8a, 0xfe, 0xeb,
+                                         0xb6, 0x96, 0x0b, 0x3a, 0xab, 0xe6 };
+    /*
+     * One-byte extension body (8 bytes, length 2):
+     *   00, 0A          padding (ID 0; 0A is not a length)
+     *   11, A5, 5A      ID 1, two data bytes, encrypted
+     *   03, 00          padding
+     *   F0              ID 15, length nibble does not fit
+     */
+    uint8_t one_byte[28 + SRTP_MAX_TAG_LEN] = {
+        0x90, 0x0f, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xca, 0xfe,
+        0xba, 0xbe, 0xbe, 0xde, 0x00, 0x02, 0x00, 0x0a, 0x11, 0xa5,
+        0x5a, 0x03, 0x00, 0xf0, 0xab, 0xab, 0xab, 0xab
+    };
+    /*
+     * Two-byte extension body (8 bytes, length 2):
+     *   02 00           ID 2, no data
+     *   00 3F           padding; 3F is not a length
+     *   01 02 A5 5A     ID 1, two data bytes, encrypted
+     */
+    uint8_t two_byte[28 + SRTP_MAX_TAG_LEN] = {
+        0x90, 0x0f, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0xca, 0xfe,
+        0xba, 0xbe, 0x10, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x3f,
+        0x01, 0x02, 0xa5, 0x5a, 0xab, 0xab, 0xab, 0xab
+    };
+    uint8_t one_byte_ref[28];
+    uint8_t two_byte_ref[28];
+    const size_t packet_len = 28;
+    srtp_t sender;
+    srtp_t receiver;
+    srtp_policy_t policy;
+    uint8_t headers[3] = { 1, 3, 4 };
+    size_t len;
+
+    memcpy(one_byte_ref, one_byte, packet_len);
+    memcpy(two_byte_ref, two_byte, packet_len);
+
+    CHECK_OK(srtp_policy_create(&policy));
+    CHECK_OK(srtp_policy_set_profile(policy, srtp_profile_aes128_cm_sha1_80));
+    CHECK_OK(srtp_policy_set_ssrc(policy,
+                                  (srtp_ssrc_t){ ssrc_specific, 0xcafebabe }));
+    CHECK_OK(policy_set_key(policy, test_key_ext_headers));
+    for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); i++) {
+        CHECK_OK(srtp_policy_add_enc_hdr_xtnd_id(policy, headers[i]));
+    }
+    CHECK_OK(srtp_create(&sender, policy));
+    CHECK_OK(srtp_create(&receiver, policy));
+
+    len = packet_len;
+    CHECK_OK(call_srtp_protect(sender, one_byte, &len, 0));
+    CHECK(one_byte[16] == 0x00);
+    CHECK(one_byte[17] == 0x0a);
+    CHECK(one_byte[21] == 0x03);
+    CHECK(one_byte[22] == 0x00);
+    CHECK(one_byte[23] == 0xf0);
+    CHECK(memcmp(one_byte + 19, one_byte_ref + 19, 2) != 0);
+    CHECK_OK(call_srtp_unprotect(receiver, one_byte, &len));
+    CHECK(len == packet_len);
+    CHECK_BUFFER_EQUAL(one_byte, one_byte_ref, packet_len);
+
+    len = packet_len;
+    CHECK_OK(call_srtp_protect(sender, two_byte, &len, 0));
+    CHECK(two_byte[16] == 0x02);
+    CHECK(two_byte[17] == 0x00);
+    CHECK(two_byte[18] == 0x00);
+    CHECK(two_byte[19] == 0x3f);
+    CHECK(two_byte[20] == 0x01);
+    CHECK(two_byte[21] == 0x02);
+    CHECK(memcmp(two_byte + 22, two_byte_ref + 22, 2) != 0);
+    CHECK_OK(call_srtp_unprotect(receiver, two_byte, &len));
+    CHECK(len == packet_len);
+    CHECK_BUFFER_EQUAL(two_byte, two_byte_ref, packet_len);
+
+    CHECK_OK(srtp_dealloc(sender));
+    CHECK_OK(srtp_dealloc(receiver));
+    srtp_policy_destroy(policy);
+
+    return srtp_err_status_ok;
+}
 
 /*
  * Test vectors taken from RFC 6904, Appendix A
