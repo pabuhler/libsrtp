@@ -138,6 +138,30 @@ srtp_err_status_t srtp_test_template_outbound_direction(void);
 
 srtp_err_status_t srtp_test_update_mki(void);
 
+srtp_err_status_t srtp_test_rtp_key_lifetime(void);
+
+srtp_err_status_t srtp_test_rtcp_key_lifetime(void);
+
+#ifdef HAVE_GCM
+srtp_err_status_t srtp_test_rtp_key_lifetime_gcm(void);
+
+srtp_err_status_t srtp_test_rtcp_key_lifetime_gcm(void);
+#endif
+
+srtp_err_status_t srtp_test_key_lifetime_template_sharing(void);
+
+srtp_err_status_t srtp_test_key_lifetime_soft_threshold(void);
+
+srtp_err_status_t srtp_test_key_lifetime_update(void);
+
+srtp_err_status_t srtp_test_key_lifetime_mki(void);
+
+srtp_err_status_t srtp_test_key_lifetime_null_cipher(void);
+
+srtp_err_status_t srtp_test_key_lifetime_same_session(void);
+
+srtp_err_status_t srtp_test_key_lifetime_defaults(void);
+
 srtp_err_status_t srtp_test_protect_trailer_length(void);
 
 srtp_err_status_t srtp_test_protect_rtcp_trailer_length(void);
@@ -958,6 +982,97 @@ int main(int argc, char *argv[])
          */
         printf("testing srtp_update_mki()...");
         if (srtp_test_update_mki() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing SRTP key lifetime enforcement...");
+        if (srtp_test_rtp_key_lifetime() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+#ifdef HAVE_GCM
+        printf("testing SRTP key lifetime enforcement (GCM)...");
+        if (srtp_test_rtp_key_lifetime_gcm() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+#endif
+
+        printf("testing SRTCP key lifetime enforcement...");
+        if (srtp_test_rtcp_key_lifetime() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+#ifdef HAVE_GCM
+        printf("testing SRTCP key lifetime enforcement (GCM)...");
+        if (srtp_test_rtcp_key_lifetime_gcm() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+#endif
+
+        printf("testing key lifetime sharing for template streams...");
+        if (srtp_test_key_lifetime_template_sharing() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing key lifetime soft limit threshold...");
+        if (srtp_test_key_lifetime_soft_threshold() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing key lifetime carry over on srtp_update()...");
+        if (srtp_test_key_lifetime_update() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing key lifetimes with mki...");
+        if (srtp_test_key_lifetime_mki() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing key lifetime of the null cipher...");
+        if (srtp_test_key_lifetime_null_cipher() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing key lifetime shared across streams...");
+        if (srtp_test_key_lifetime_same_session() == srtp_err_status_ok) {
+            printf("passed\n");
+        } else {
+            printf("failed\n");
+            exit(1);
+        }
+
+        printf("testing installed key lifetime defaults and overrides...");
+        if (srtp_test_key_lifetime_defaults() == srtp_err_status_ok) {
             printf("passed\n");
         } else {
             printf("failed\n");
@@ -6130,6 +6245,1661 @@ srtp_err_status_t srtp_test_update_mki(void)
     }
 
     srtp_policy_destroy(policy);
+
+    return srtp_err_status_ok;
+}
+
+static size_t key_lifetime_soft_events;
+static size_t key_lifetime_hard_events;
+static uint32_t key_lifetime_hard_event_ssrc;
+static uint8_t key_lifetime_mki[TEST_MKI_ID_SIZE];
+static size_t key_lifetime_mki_len;
+static srtp_err_status_t key_lifetime_mki_status;
+static srtp_err_status_t key_lifetime_copy_status;
+
+static void key_lifetime_event_handler(srtp_event_data_t *data)
+{
+    const uint8_t *mki = NULL;
+    size_t len = 0;
+    srtp_event_data_t copy = *data;
+
+    /* only the pointer passed to the handler may be used with the getter */
+    key_lifetime_copy_status = srtp_event_get_mki(&copy, &mki, &len);
+
+    key_lifetime_mki_status = srtp_event_get_mki(data, &mki, &len);
+    key_lifetime_mki_len = 0;
+    if (key_lifetime_mki_status == srtp_err_status_ok && len > 0 &&
+        len <= sizeof(key_lifetime_mki)) {
+        memcpy(key_lifetime_mki, mki, len);
+        key_lifetime_mki_len = len;
+    } else if (key_lifetime_mki_status == srtp_err_status_ok) {
+        key_lifetime_mki_len = len;
+    }
+
+    if (data->event == event_key_soft_limit) {
+        key_lifetime_soft_events++;
+    } else if (data->event == event_key_hard_limit) {
+        key_lifetime_hard_events++;
+        key_lifetime_hard_event_ssrc = data->ssrc;
+    }
+}
+
+static void key_lifetime_reset_events(void)
+{
+    key_lifetime_soft_events = 0;
+    key_lifetime_hard_events = 0;
+    key_lifetime_hard_event_ssrc = 0;
+    key_lifetime_mki_len = 0;
+    key_lifetime_mki_status = srtp_err_status_fail;
+    CHECK_OK(srtp_install_event_handler(key_lifetime_event_handler));
+}
+
+static srtp_err_status_t key_lifetime_create_policy(srtp_policy_t *policy,
+                                                    srtp_ssrc_t ssrc,
+                                                    srtp_profile_t profile,
+                                                    const uint8_t *key,
+                                                    uint64_t rtp_lifetime,
+                                                    uint64_t rtcp_lifetime)
+{
+    CHECK_OK(srtp_policy_create(policy));
+    CHECK_OK(srtp_policy_set_ssrc(*policy, ssrc));
+    CHECK_OK(srtp_policy_set_profile(*policy, profile));
+    CHECK_OK(policy_set_key(*policy, key));
+    CHECK_OK(srtp_policy_set_key_lifetime(*policy, NULL, 0, rtp_lifetime,
+                                          rtcp_lifetime));
+
+    return srtp_err_status_ok;
+}
+
+static void key_lifetime_protect_rtp(srtp_t sender, uint32_t ssrc, uint16_t seq)
+{
+    size_t packet_len;
+    uint8_t *packet =
+        create_rtp_test_packet(28, ssrc, seq, seq, false, &packet_len, NULL);
+    CHECK_OK(call_srtp_protect(sender, packet, &packet_len, 0));
+    free(packet);
+}
+
+static void key_lifetime_expect_protect_rtp(srtp_t sender,
+                                            uint32_t ssrc,
+                                            uint16_t seq,
+                                            srtp_err_status_t expected)
+{
+    size_t packet_len;
+    size_t output_len;
+    uint8_t *packet = create_rtp_test_packet(28, ssrc, seq, seq, false,
+                                             &packet_len, &output_len);
+    size_t capacity = output_len;
+    uint8_t original[28 + 12 + SRTP_MAX_TRAILER_LEN + 4];
+
+    CHECK(capacity <= sizeof(original));
+    memcpy(original, packet, capacity);
+    CHECK_RETURN(call_srtp_protect2(sender, packet, packet_len, &output_len, 0),
+                 expected);
+    if (expected == srtp_err_status_key_expired) {
+        CHECK(output_len == capacity);
+        CHECK(memcmp(original, packet, capacity) == 0);
+    }
+    free(packet);
+}
+
+static srtp_err_status_t key_lifetime_create_mki_policy(
+    srtp_policy_t *policy,
+    test_master_key_t **keys,
+    size_t num_keys)
+{
+    CHECK_OK(srtp_policy_create(policy));
+    CHECK_OK(
+        srtp_policy_set_ssrc(*policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }));
+    CHECK_OK(srtp_policy_set_profile(*policy, srtp_profile_aes128_cm_sha1_80));
+    CHECK_OK(srtp_policy_use_mki(*policy, TEST_MKI_ID_SIZE));
+    CHECK_OK(policy_add_keys(*policy, keys, num_keys));
+
+    return srtp_err_status_ok;
+}
+
+static void key_lifetime_protect_rtp_mki(srtp_t sender,
+                                         uint32_t ssrc,
+                                         uint16_t seq,
+                                         size_t mki_index)
+{
+    size_t packet_len;
+    uint8_t *packet =
+        create_rtp_test_packet(28, ssrc, seq, seq, false, &packet_len, NULL);
+    CHECK_OK(call_srtp_protect(sender, packet, &packet_len, mki_index));
+    free(packet);
+}
+
+static void key_lifetime_expect_protect_rtp_mki(srtp_t sender,
+                                                uint32_t ssrc,
+                                                uint16_t seq,
+                                                size_t mki_index,
+                                                srtp_err_status_t expected)
+{
+    size_t packet_len;
+    uint8_t *packet =
+        create_rtp_test_packet(28, ssrc, seq, seq, false, &packet_len, NULL);
+    CHECK_RETURN(call_srtp_protect(sender, packet, &packet_len, mki_index),
+                 expected);
+    free(packet);
+}
+
+static void key_lifetime_protect_rtcp(srtp_t sender, uint32_t ssrc)
+{
+    size_t packet_len;
+    uint8_t *packet = create_rtcp_test_packet(28, ssrc, &packet_len, NULL);
+    CHECK_OK(call_srtp_protect_rtcp(sender, packet, &packet_len, 0));
+    free(packet);
+}
+
+static void key_lifetime_expect_protect_rtcp(srtp_t sender,
+                                             uint32_t ssrc,
+                                             srtp_err_status_t expected)
+{
+    size_t packet_len;
+    size_t output_len;
+    uint8_t *packet =
+        create_rtcp_test_packet(28, ssrc, &packet_len, &output_len);
+    size_t capacity = output_len;
+    uint8_t original[28 + 8 + SRTP_MAX_SRTCP_TRAILER_LEN + 4];
+
+    CHECK(capacity <= sizeof(original));
+    memcpy(original, packet, capacity);
+    CHECK_RETURN(
+        call_srtp_protect_rtcp2(sender, packet, packet_len, &output_len, 0),
+        expected);
+    if (expected == srtp_err_status_key_expired) {
+        CHECK(output_len == capacity);
+        CHECK(memcmp(original, packet, capacity) == 0);
+    }
+    free(packet);
+}
+
+static void key_lifetime_send_receive_rtcp(srtp_t sender,
+                                           srtp_t receiver,
+                                           uint32_t ssrc)
+{
+    size_t packet_len;
+    uint8_t *packet = create_rtcp_test_packet(28, ssrc, &packet_len, NULL);
+    CHECK_OK(call_srtp_protect_rtcp(sender, packet, &packet_len, 0));
+    CHECK_OK(call_srtp_unprotect_rtcp(receiver, packet, &packet_len));
+    free(packet);
+}
+
+static uint8_t *key_lifetime_protected_packet(srtp_t sender,
+                                              uint32_t ssrc,
+                                              uint16_t seq,
+                                              bool rtcp,
+                                              size_t mki_index,
+                                              size_t *length)
+{
+    if (rtcp) {
+        uint8_t *packet = create_rtcp_test_packet(28, ssrc, length, NULL);
+        CHECK_OK(call_srtp_protect_rtcp(sender, packet, length, mki_index));
+        return packet;
+    }
+
+    uint8_t *packet =
+        create_rtp_test_packet(28, ssrc, seq, seq, false, length, NULL);
+    CHECK_OK(call_srtp_protect(sender, packet, length, mki_index));
+    return packet;
+}
+
+static void key_lifetime_receive_profile(srtp_profile_t profile,
+                                         const uint8_t *key,
+                                         bool rtcp)
+{
+    const uint32_t explicit_ssrc = 0xdecaf001;
+    const uint32_t wildcard_ssrc = 0xdecaf002;
+    const uint32_t unknown_ssrc = 0xdecaf003;
+    const uint32_t outbound_ssrc = 0xdecaf004;
+    srtp_err_status_t (*unprotect)(srtp_t, uint8_t *, size_t, size_t *) =
+        rtcp ? call_srtp_unprotect_rtcp2 : call_srtp_unprotect2;
+    srtp_t receiver;
+    srtp_t sender;
+    srtp_policy_t policy;
+    srtp_policy_t update_policy;
+    size_t length;
+    size_t output_length;
+    uint8_t *packet;
+    uint8_t saved[128];
+    const size_t key_len = srtp_profile_get_master_key_length(profile);
+    const size_t salt_len = srtp_profile_get_master_salt_length(profile);
+
+    CHECK_OK(srtp_policy_create(&policy));
+    CHECK_OK(srtp_policy_set_profile(policy, profile));
+    CHECK_OK(srtp_policy_use_mki(policy, TEST_MKI_ID_SIZE));
+    CHECK_OK(srtp_policy_add_key(policy, key, key_len, key + key_len, salt_len,
+                                 test_mki_id, TEST_MKI_ID_SIZE));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          2, 2));
+    CHECK_OK(
+        srtp_policy_set_ssrc(policy, (srtp_ssrc_t){ ssrc_any_inbound, 0 }));
+    CHECK_OK(srtp_create(&receiver, policy));
+
+    /* Later stream additions and updates inherit the installed budgets. */
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          1, 1));
+    CHECK_OK(srtp_policy_clone(policy, &update_policy));
+    CHECK_OK(srtp_policy_set_ssrc(
+        policy, (srtp_ssrc_t){ ssrc_specific, explicit_ssrc }));
+    CHECK_OK(srtp_stream_add(receiver, policy));
+    CHECK_OK(srtp_policy_set_ssrc(
+        policy, (srtp_ssrc_t){ ssrc_specific, outbound_ssrc }));
+    CHECK_OK(srtp_stream_add(receiver, policy));
+
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          0, 0));
+    CHECK_OK(srtp_policy_add_key(policy, test_alt_key, key_len,
+                                 test_alt_key + key_len, salt_len,
+                                 test_mki_id_2, TEST_MKI_ID_SIZE));
+    CHECK_OK(
+        srtp_policy_set_ssrc(policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    packet = key_lifetime_protected_packet(receiver, outbound_ssrc, 1, rtcp, 0,
+                                           &length);
+    free(packet);
+
+    /* A packet in the other protocol contributes to its own budget. */
+    packet = key_lifetime_protected_packet(sender, explicit_ssrc, 1, !rtcp, 0,
+                                           &length);
+    if (rtcp) {
+        CHECK_OK(call_srtp_unprotect(receiver, packet, &length));
+    } else {
+        CHECK_OK(call_srtp_unprotect_rtcp(receiver, packet, &length));
+    }
+    free(packet);
+
+    packet = key_lifetime_protected_packet(sender, unknown_ssrc, 1, rtcp, 1,
+                                           &length);
+    output_length = length;
+    CHECK_RETURN(unprotect(receiver, packet, length, &output_length),
+                 srtp_err_status_bad_mki);
+    CHECK(srtp_get_stream(receiver, htonl(unknown_ssrc)) == NULL);
+    free(packet);
+
+    packet = key_lifetime_protected_packet(sender, explicit_ssrc, 1, rtcp, 0,
+                                           &length);
+    CHECK(length <= sizeof(saved));
+    memcpy(saved, packet, length);
+    output_length = 1;
+    CHECK_RETURN(unprotect(receiver, packet, length, &output_length),
+                 srtp_err_status_buffer_small);
+
+    /* Corrupt a payload byte and retain the valid packet for a retry. */
+    memcpy(packet, saved, length);
+    packet[16] ^= 1;
+    output_length = length;
+    CHECK_RETURN(unprotect(receiver, packet, length, &output_length),
+                 srtp_err_status_auth_fail);
+
+    memcpy(packet, saved, length);
+    output_length = length;
+    CHECK_OK(unprotect(receiver, packet, length, &output_length));
+    memcpy(packet, saved, length);
+    output_length = length;
+    CHECK_RETURN(unprotect(receiver, packet, length, &output_length),
+                 srtp_err_status_replay_fail);
+    CHECK(key_lifetime_hard_events == 0);
+    free(packet);
+
+    CHECK_OK(srtp_update(receiver, update_policy));
+    srtp_policy_destroy(update_policy);
+    packet = key_lifetime_protected_packet(sender, wildcard_ssrc, 1, rtcp, 0,
+                                           &length);
+    CHECK(length <= sizeof(saved));
+    memcpy(saved, packet, length);
+    output_length = length;
+    CHECK_OK(unprotect(receiver, packet, length, &output_length));
+    CHECK(srtp_get_stream(receiver, htonl(wildcard_ssrc)) != NULL);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK(key_lifetime_hard_event_ssrc == wildcard_ssrc);
+    CHECK(key_lifetime_mki_status == srtp_err_status_ok);
+    CHECK(key_lifetime_mki_len == TEST_MKI_ID_SIZE);
+    CHECK(memcmp(key_lifetime_mki, test_mki_id, TEST_MKI_ID_SIZE) == 0);
+
+    /* Expiry takes precedence when replaying the last accepted packet. */
+    memcpy(packet, saved, length);
+    output_length = length;
+    CHECK_RETURN(unprotect(receiver, packet, length, &output_length),
+                 srtp_err_status_key_expired);
+    CHECK(output_length == length);
+    CHECK(memcmp(saved, packet, length) == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    free(packet);
+
+    /* Both receive protocols reject this key before writing output. */
+    for (size_t protocol = 0; protocol < 2; ++protocol) {
+        bool control = protocol != 0;
+        packet = key_lifetime_protected_packet(sender, unknown_ssrc, 2, control,
+                                               0, &length);
+        CHECK(length <= sizeof(saved));
+        memcpy(saved, packet, length);
+        output_length = length;
+        srtp_err_status_t status =
+            control ? call_srtp_unprotect_rtcp2(receiver, packet, length,
+                                                &output_length)
+                    : call_srtp_unprotect2(receiver, packet, length,
+                                           &output_length);
+        CHECK_RETURN(status, srtp_err_status_key_expired);
+        CHECK(output_length == length);
+        CHECK(memcmp(saved, packet, length) == 0);
+        CHECK(srtp_get_stream(receiver, htonl(unknown_ssrc)) == NULL);
+        CHECK(key_lifetime_hard_events == 1);
+        free(packet);
+    }
+
+    /* The transmit budget is independent and still has one packet left. */
+    packet = key_lifetime_protected_packet(receiver, outbound_ssrc, 2, rtcp, 0,
+                                           &length);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK(key_lifetime_hard_event_ssrc == outbound_ssrc);
+    free(packet);
+    CHECK_OK(srtp_dealloc(receiver));
+    CHECK_OK(srtp_dealloc(sender));
+}
+
+static srtp_err_status_t srtp_test_rtp_key_lifetime_profile(
+    srtp_profile_t profile,
+    const uint8_t *key)
+{
+    srtp_t sender;
+    srtp_policy_t policy;
+    uint8_t *packet;
+    size_t packet_len;
+    const uint32_t ssrc = 0xdecafbad;
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 2, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (uint16_t seq = 1; seq <= 2; seq++) {
+        packet = create_rtp_test_packet(28, ssrc, seq, seq, false, &packet_len,
+                                        NULL);
+        CHECK_OK(call_srtp_protect(sender, packet, &packet_len, 0));
+        free(packet);
+    }
+    packet = create_rtp_test_packet(28, ssrc, 3, 3, false, &packet_len, NULL);
+    CHECK_RETURN(call_srtp_protect(sender, packet, &packet_len, 0),
+                 srtp_err_status_key_expired);
+    /* the soft limit falls on the last packet, so only the hard limit */
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK(key_lifetime_mki_status == srtp_err_status_ok);
+    CHECK(key_lifetime_mki_len == 0);
+    free(packet);
+
+    /* further rejected packets must not report the hard limit again */
+    for (uint16_t seq = 4; seq <= 8; seq++) {
+        key_lifetime_expect_protect_rtp(sender, ssrc, seq,
+                                        srtp_err_status_key_expired);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* an undersized output buffer preserves the selected key's budget */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 1, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    packet = create_rtp_test_packet(28, ssrc, 1, 1, false, &packet_len, NULL);
+    {
+        size_t protected_len = packet_len;
+        CHECK_RETURN(
+            call_srtp_protect2(sender, packet, packet_len, &protected_len, 0),
+            srtp_err_status_buffer_small);
+    }
+    free(packet);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 0);
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(sender, ssrc, 2,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 2, 0));
+    CHECK_OK(srtp_policy_set_allow_repeat_tx(policy, true));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(sender, ssrc, 2,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 2, 2));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 2);
+    key_lifetime_expect_protect_rtcp(sender, ssrc, srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    key_lifetime_receive_profile(profile, key, false);
+
+    /*
+     * a failed protect preserves the budget after partial encryption.
+     * the first extension element is valid, so the keystream is produced;
+     * the second element runs past the header.
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 1, 0));
+    CHECK_OK(srtp_policy_add_enc_hdr_xtnd_id(policy, 1));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    {
+        size_t rtp_len = 12 + 8 + 28;
+        size_t srtp_len = rtp_len + SRTP_MAX_TRAILER_LEN;
+        uint8_t *bad = (uint8_t *)calloc(1, srtp_len);
+        srtp_hdr_t *hdr;
+        uint8_t ext[8] = { 0xbe, 0xde, 0x00, 0x01, 0x10, 0xaa, 0x1f, 0x00 };
+
+        CHECK(bad != NULL);
+        hdr = (srtp_hdr_t *)bad;
+        hdr->version = 2;
+        hdr->x = 1;
+        hdr->pt = 0xf;
+        hdr->seq = htons(1);
+        hdr->ts = htonl(1);
+        hdr->ssrc = htonl(ssrc);
+        memcpy(bad + 12, ext, sizeof(ext));
+        memset(bad + 20, 0xab, 28);
+
+        key_lifetime_reset_events();
+        CHECK_RETURN(call_srtp_protect2(sender, bad, rtp_len, &srtp_len, 0),
+                     srtp_err_status_parse_err);
+        CHECK(key_lifetime_soft_events == 0);
+        CHECK(key_lifetime_hard_events == 0);
+        free(bad);
+
+        key_lifetime_protect_rtp(sender, ssrc, 2);
+        CHECK(key_lifetime_hard_events == 1);
+        key_lifetime_expect_protect_rtp(sender, ssrc, 3,
+                                        srtp_err_status_key_expired);
+        CHECK(key_lifetime_hard_events == 1);
+    }
+    CHECK_OK(srtp_dealloc(sender));
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_rtp_key_lifetime(void)
+{
+    return srtp_test_rtp_key_lifetime_profile(srtp_profile_aes128_cm_sha1_80,
+                                              test_key);
+}
+
+#ifdef HAVE_GCM
+srtp_err_status_t srtp_test_rtp_key_lifetime_gcm(void)
+{
+    return srtp_test_rtp_key_lifetime_profile(srtp_profile_aead_aes_128_gcm,
+                                              test_key_gcm);
+}
+#endif
+
+static srtp_err_status_t srtp_test_rtcp_key_lifetime_profile(
+    srtp_profile_t profile,
+    const uint8_t *key)
+{
+    srtp_t sender;
+    srtp_t receiver;
+    srtp_policy_t policy;
+    uint8_t *packet;
+    size_t packet_len;
+    uint32_t srtcp_index;
+    const uint32_t ssrc = 0xdecafbad;
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 0, 2));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (uint16_t i = 0; i < 2; i++) {
+        packet = create_rtcp_test_packet(28, ssrc, &packet_len, NULL);
+        CHECK_OK(call_srtp_protect_rtcp(sender, packet, &packet_len, 0));
+        free(packet);
+    }
+    packet = create_rtcp_test_packet(28, ssrc, &packet_len, NULL);
+    CHECK_RETURN(call_srtp_protect_rtcp(sender, packet, &packet_len, 0),
+                 srtp_err_status_key_expired);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    free(packet);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* an undersized output buffer preserves the selected key's budget */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 0, 1));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    packet = create_rtcp_test_packet(28, ssrc, &packet_len, NULL);
+    {
+        size_t protected_len = packet_len;
+        CHECK_RETURN(call_srtp_protect_rtcp2(sender, packet, packet_len,
+                                             &protected_len, 0),
+                     srtp_err_status_buffer_small);
+    }
+    free(packet);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 0);
+    key_lifetime_protect_rtcp(sender, ssrc);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtcp(sender, ssrc, srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* A sender uses SRTCP index zero for its first packet by default. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc }, profile, key, 0, 2));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_protect_rtcp(sender, ssrc);
+    CHECK_OK(srtp_stream_get_srtcp_index(sender, ssrc, &srtcp_index));
+    CHECK(srtcp_index == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* Exhaust the key budget and the SRTCP index on the same packet. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc }, profile, key, 0, 2));
+    CHECK_OK(srtp_policy_set_srtcp_index(policy, SRTCP_INDEX_MASK - 1));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtcp(sender, ssrc);
+    key_lifetime_protect_rtcp(sender, ssrc);
+    CHECK_RETURN(srtp_stream_get_srtcp_index(sender, ssrc, &srtcp_index),
+                 srtp_err_status_pkt_idx_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtcp(sender, ssrc, srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* Exhaust the SRTCP index with one packet left in the key budget. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc }, profile, key, 0, 3));
+    CHECK_OK(srtp_policy_set_srtcp_index(policy, SRTCP_INDEX_MASK - 1));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_inbound, 0 }, profile, key, 0, 0));
+    CHECK_OK(srtp_create(&receiver, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_send_receive_rtcp(sender, receiver, ssrc);
+    key_lifetime_send_receive_rtcp(sender, receiver, ssrc);
+    CHECK_RETURN(srtp_stream_get_srtcp_index(sender, ssrc, &srtcp_index),
+                 srtp_err_status_pkt_idx_expired);
+    CHECK_RETURN(srtp_stream_get_srtcp_index(receiver, ssrc, &srtcp_index),
+                 srtp_err_status_pkt_idx_expired);
+    CHECK_OK(srtp_dealloc(receiver));
+    key_lifetime_expect_protect_rtcp(sender, ssrc,
+                                     srtp_err_status_pkt_idx_expired);
+    CHECK(key_lifetime_hard_events == 0);
+
+    /* A fresh key inherits the exhausted SRTCP index. */
+    CHECK_OK(key_lifetime_create_policy(&policy,
+                                        (srtp_ssrc_t){ ssrc_specific, ssrc },
+                                        profile, test_alt_key, 0, 3));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    CHECK_RETURN(srtp_stream_get_srtcp_index(sender, ssrc, &srtcp_index),
+                 srtp_err_status_pkt_idx_expired);
+    key_lifetime_expect_protect_rtcp(sender, ssrc,
+                                     srtp_err_status_pkt_idx_expired);
+    CHECK(key_lifetime_hard_events == 0);
+    CHECK_OK(srtp_dealloc(sender));
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }, profile, key, 2, 2));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtcp(sender, ssrc);
+    key_lifetime_protect_rtcp(sender, ssrc);
+    key_lifetime_expect_protect_rtp(sender, ssrc, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    key_lifetime_receive_profile(profile, key, true);
+
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_rtcp_key_lifetime(void)
+{
+    return srtp_test_rtcp_key_lifetime_profile(srtp_profile_aes128_cm_sha1_80,
+                                               test_key);
+}
+
+#ifdef HAVE_GCM
+srtp_err_status_t srtp_test_rtcp_key_lifetime_gcm(void)
+{
+    return srtp_test_rtcp_key_lifetime_profile(srtp_profile_aead_aes_128_gcm,
+                                               test_key_gcm);
+}
+#endif
+
+srtp_err_status_t srtp_test_key_lifetime_template_sharing(void)
+{
+    srtp_t session;
+    srtp_policy_t policy;
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 2));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, 0xdecaf001, 1);
+    key_lifetime_protect_rtp(session, 0xdecaf002, 1);
+    /* the packet that exhausted the budget reported the hard limit once */
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(session, 0xdecaf001, 2,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(session, 0xdecaf002, 3,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtcp(session, 0xdecaf002,
+                                     srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+
+    /* A rejected protect does not register a new SSRC. */
+    key_lifetime_expect_protect_rtp(session, 0xdecaf003, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(srtp_get_stream(session, htonl(0xdecaf003)) == NULL);
+    key_lifetime_expect_protect_rtcp(session, 0xdecaf004,
+                                     srtp_err_status_key_expired);
+    CHECK(srtp_get_stream(session, htonl(0xdecaf004)) == NULL);
+    CHECK(key_lifetime_hard_events == 1);
+
+    CHECK_OK(srtp_dealloc(session));
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 2));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtcp(session, 0xdecaf101);
+    key_lifetime_protect_rtcp(session, 0xdecaf102);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtcp(session, 0xdecaf101,
+                                     srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtcp(session, 0xdecaf102,
+                                     srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(session, 0xdecaf102, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+
+    CHECK_OK(srtp_dealloc(session));
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_key_lifetime_soft_threshold(void)
+{
+    srtp_t sender;
+    srtp_policy_t policy;
+    const uint32_t ssrc = 0xdecafbad;
+    uint16_t seq;
+
+    /*
+     * the soft limit is a tenth of the lifetime, so a lifetime of 1000 warns
+     * once 99 packets are left, i.e. on packet 901
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 1000, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (seq = 1; seq <= 900; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc, seq);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 0);
+
+    key_lifetime_protect_rtp(sender, ssrc, 901);
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK(key_lifetime_hard_events == 0);
+
+    for (seq = 902; seq <= 1000; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc, seq);
+    }
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK(key_lifetime_hard_events == 1);
+
+    key_lifetime_expect_protect_rtp(sender, ssrc, 1001,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /*
+     * a lifetime shorter than the former fixed threshold of 0x10000 must not
+     * warn on the very first packet
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 5, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (seq = 1; seq <= 4; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc, seq);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+
+    /* the warning would coincide with expiry, so only the hard limit */
+    key_lifetime_protect_rtp(sender, ssrc, 5);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /*
+     * 20 is the shortest lifetime whose warning comes before expiry: the soft
+     * limit is 2, so packet 19 leaves 1 and warns, and packet 20 expires
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 20, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (seq = 1; seq <= 18; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc, seq);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+    key_lifetime_protect_rtp(sender, ssrc, 19);
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK(key_lifetime_hard_events == 0);
+    key_lifetime_protect_rtp(sender, ssrc, 20);
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* with a lifetime of 19 the soft limit is 1, which is the expiring packet
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 19, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (seq = 1; seq <= 19; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc, seq);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_key_lifetime_update(void)
+{
+    srtp_t sender;
+    srtp_policy_t policy;
+    const uint32_t ssrc = 0xdecafbad;
+
+    /* re-keying with the same master key continues the existing budget */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 4, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 2);
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, NULL, 0, 1, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_protect_rtp(sender, ssrc, 3);
+    key_lifetime_protect_rtp(sender, ssrc, 4);
+    key_lifetime_expect_protect_rtp(sender, ssrc, 5,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* an exhausted master key stays exhausted across the update */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 2);
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_expect_protect_rtp(sender, ssrc, 3,
+                                    srtp_err_status_key_expired);
+    /* a stream seen for the first time after the update is expired too */
+    key_lifetime_expect_protect_rtp(sender, 0xdecaf002, 1,
+                                    srtp_err_status_key_expired);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* re-keying with a different master key grants a fresh budget */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 2);
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_alt_key, 2, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_protect_rtp(sender, ssrc, 3);
+    key_lifetime_protect_rtp(sender, ssrc, 4);
+    key_lifetime_expect_protect_rtp(sender, ssrc, 5,
+                                    srtp_err_status_key_expired);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* the same carry over applies to a stream with a specific ssrc */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc },
+        srtp_profile_aes128_cm_sha1_80, test_key, 4, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 2);
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_protect_rtp(sender, ssrc, 3);
+    key_lifetime_protect_rtp(sender, ssrc, 4);
+    key_lifetime_expect_protect_rtp(sender, ssrc, 5,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* the rtcp budget carries over the same way */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 0, 4));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtcp(sender, ssrc);
+    key_lifetime_protect_rtcp(sender, ssrc);
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_protect_rtcp(sender, ssrc);
+    key_lifetime_protect_rtcp(sender, ssrc);
+    key_lifetime_expect_protect_rtcp(sender, ssrc, srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* Usage across both cloned streams survives a wildcard update. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 4, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, 0xdecaf001, 1);
+    key_lifetime_protect_rtp(sender, 0xdecaf001, 2);
+    key_lifetime_protect_rtp(sender, 0xdecaf002, 1);
+
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, NULL, 0, 16, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    CHECK(key_lifetime_hard_events == 0);
+    key_lifetime_protect_rtp(sender, 0xdecaf002, 2);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(sender, 0xdecaf001, 3,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /*
+     * with every cloned stream removed only the template still holds the
+     * expired key, and an update with that key must not revive it
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc, 1);
+    key_lifetime_protect_rtp(sender, ssrc, 2);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_stream_remove(sender, ssrc));
+
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_expect_protect_rtp(sender, 0xdecaf001, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /*
+     * an identical update after the soft warning must not report it again.
+     * lifetime 100 warns when 9 packets remain, which is packet 91.
+     */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 100, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (uint16_t seq = 1; seq <= 91; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc, seq);
+    }
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 100, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+    key_lifetime_protect_rtp(sender, ssrc, 92);
+    CHECK(key_lifetime_soft_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_key_lifetime_null_cipher(void)
+{
+    srtp_t sender;
+    srtp_policy_t policy;
+    const uint32_t ssrc_a = 0xdecaf001;
+    const uint32_t ssrc_b = 0xdecaf002;
+
+    /* RTP authentication consumes the configured key budget. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_null_sha1_80, test_key, 2, 2));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(sender, ssrc_a, 1);
+    key_lifetime_protect_rtp(sender, ssrc_a, 2);
+    key_lifetime_expect_protect_rtp(sender, ssrc_a, 3,
+                                    srtp_err_status_key_expired);
+    key_lifetime_expect_protect_rtcp(sender, ssrc_a,
+                                     srtp_err_status_key_expired);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* SRTCP exhaustion is shared across profiles using the same material. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_null_sha1_32, test_key, 2, 2));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 2));
+    CHECK_OK(srtp_stream_add(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtcp(sender, ssrc_a);
+    key_lifetime_protect_rtcp(sender, ssrc_a);
+    key_lifetime_expect_protect_rtcp(sender, ssrc_a,
+                                     srtp_err_status_key_expired);
+    key_lifetime_expect_protect_rtp(sender, ssrc_b, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 1);
+
+    /* Rekeying with different material grants an independent budget. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_null_sha1_32, test_alt_key, 2, 2));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+    key_lifetime_protect_rtp(sender, ssrc_b, 1);
+    key_lifetime_protect_rtp(sender, ssrc_b, 2);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK_OK(srtp_dealloc(sender));
+
+    CHECK_OK(srtp_policy_create(&policy));
+    CHECK_OK(
+        srtp_policy_set_ssrc(policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 }));
+    CHECK_OK(srtp_policy_set_profile(policy, srtp_profile_null_null));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    for (uint16_t seq = 1; seq <= 4; seq++) {
+        key_lifetime_protect_rtp(sender, ssrc_a, seq);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == 0);
+    CHECK_OK(srtp_dealloc(sender));
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+srtp_err_status_t srtp_test_key_lifetime_same_session(void)
+{
+    srtp_t session;
+    srtp_t other;
+    srtp_policy_t policy;
+    const uint32_t ssrc_a = 0xdecaf001;
+    const uint32_t ssrc_b = 0xdecaf002;
+    const uint32_t ssrc_c = 0xdecaf003;
+
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    key_lifetime_protect_rtp(session, ssrc_a, 2);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK(key_lifetime_mki_status == srtp_err_status_ok);
+    CHECK(key_lifetime_mki_len == 0);
+
+    /* An expired shared key must not claim an unused stream for sending. */
+    srtp_stream_t stream_b = srtp_get_stream(session, htonl(ssrc_b));
+    CHECK(stream_b != NULL);
+    CHECK(stream_b->direction == dir_unknown);
+    key_lifetime_expect_protect_rtp(session, ssrc_b, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(stream_b->direction == dir_unknown);
+    key_lifetime_expect_protect_rtcp(session, ssrc_b,
+                                     srtp_err_status_key_expired);
+    CHECK(stream_b->direction == dir_unknown);
+    CHECK(key_lifetime_hard_events == 1);
+
+    CHECK_OK(srtp_stream_remove(session, ssrc_a));
+    key_lifetime_expect_protect_rtp(session, ssrc_b, 2,
+                                    srtp_err_status_key_expired);
+    CHECK_OK(srtp_dealloc(session));
+
+    /* The same master key with a different salt has an independent budget. */
+    uint8_t different_salt[SRTP_AES_ICM_128_KEY_LEN_WSALT];
+    memcpy(different_salt, test_key, sizeof(different_salt));
+    different_salt[sizeof(different_salt) - 1] ^= 1;
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_c },
+        srtp_profile_aes128_cm_sha1_80, different_salt, 2, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    key_lifetime_protect_rtp(session, ssrc_a, 2);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_protect_rtp(session, ssrc_c, 1);
+    key_lifetime_protect_rtp(session, ssrc_c, 2);
+    CHECK(key_lifetime_hard_events == 2);
+    key_lifetime_expect_protect_rtp(session, ssrc_c, 3,
+                                    srtp_err_status_key_expired);
+    CHECK_OK(srtp_dealloc(session));
+
+#ifdef HAVE_GCM
+    /* The KDF pads the GCM salt to the AES-CM salt length. Its zero-padded
+     * AES-CM equivalent is still distinct configured key material. */
+    uint8_t padded_salt[SRTP_AES_ICM_128_KEY_LEN_WSALT] = { 0 };
+    memcpy(padded_salt, test_key, SRTP_AES_GCM_128_KEY_LEN_WSALT);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, padded_salt, 1, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_aead_aes_128_gcm, padded_salt, 1, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    key_lifetime_protect_rtp(session, ssrc_b, 1);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK_OK(srtp_dealloc(session));
+#endif
+
+    /* the same key in another session is a separate flag */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&other, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    key_lifetime_protect_rtp(session, ssrc_a, 2);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_protect_rtp(other, ssrc_a, 1);
+    key_lifetime_protect_rtp(other, ssrc_a, 2);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK_OK(srtp_dealloc(session));
+    CHECK_OK(srtp_dealloc(other));
+
+    /* update keeps the remaining count and the shared expiry */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 4, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_aes128_cm_sha1_80, test_key, 4, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    key_lifetime_protect_rtp(session, ssrc_a, 2);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 4, 0));
+    CHECK_OK(srtp_update(session, policy));
+    srtp_policy_destroy(policy);
+    key_lifetime_protect_rtp(session, ssrc_a, 3);
+    key_lifetime_protect_rtp(session, ssrc_a, 4);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(session, ssrc_b, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(session));
+
+    /* a stream added on its own joins the group of the template */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_any_outbound, 0 },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_c },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    CHECK(key_lifetime_hard_events == 0);
+    key_lifetime_protect_rtp(session, ssrc_b, 1);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(session, ssrc_c, 1,
+                                    srtp_err_status_key_expired);
+    key_lifetime_expect_protect_rtp(session, ssrc_a, 1,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(session));
+
+    /* Removing one stream preserves the shared budget of its sibling. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_a },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_policy_destroy(policy);
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_b },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp(session, ssrc_a, 1);
+    CHECK_OK(srtp_stream_remove(session, ssrc_a));
+    key_lifetime_protect_rtp(session, ssrc_b, 1);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp(session, ssrc_b, 2,
+                                    srtp_err_status_key_expired);
+    CHECK_OK(srtp_stream_remove(session, ssrc_b));
+    /* Reinstalling the key after its last reference starts a new budget. */
+    CHECK_OK(key_lifetime_create_policy(
+        &policy, (srtp_ssrc_t){ ssrc_specific, ssrc_c },
+        srtp_profile_aes128_cm_sha1_80, test_key, 2, 0));
+    CHECK_OK(srtp_stream_add(session, policy));
+    srtp_policy_destroy(policy);
+    key_lifetime_protect_rtp(session, ssrc_c, 1);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_protect_rtp(session, ssrc_c, 2);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK(key_lifetime_hard_event_ssrc == ssrc_c);
+    key_lifetime_expect_protect_rtp(session, ssrc_c, 3,
+                                    srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK_OK(srtp_dealloc(session));
+
+    CHECK_OK(srtp_install_event_handler(NULL));
+
+    return srtp_err_status_ok;
+}
+
+static void key_lifetime_check_installed_limits(srtp_policy_t policy,
+                                                uint32_t ssrc,
+                                                uint64_t rtp_lifetime,
+                                                uint64_t rtcp_lifetime)
+{
+    srtp_t session;
+    CHECK_OK(srtp_create(&session, policy));
+    srtp_stream_t stream = srtp_get_stream(session, htonl(ssrc));
+    CHECK(stream != NULL);
+    const srtp_key_expiry_group_t *group = stream->session_keys[0].expiry_group;
+    CHECK(group != NULL);
+    CHECK(group->send.rtp_limit.limit == rtp_lifetime);
+    CHECK(group->send.rtcp_limit.limit == rtcp_lifetime);
+    CHECK(group->receive.rtp_limit.limit == rtp_lifetime);
+    CHECK(group->receive.rtcp_limit.limit == rtcp_lifetime);
+    CHECK_OK(srtp_dealloc(session));
+}
+
+srtp_err_status_t srtp_test_key_lifetime_defaults(void)
+{
+    srtp_policy_t policy;
+    const uint32_t ssrc = 0xdecafbad;
+    const uint64_t default_lifetime = (uint64_t)1 << 31;
+    const uint64_t rtp_max_lifetime = (uint64_t)1 << 48;
+    const uint64_t rtcp_max_lifetime = (uint64_t)1 << 31;
+
+    CHECK_OK(srtp_policy_create(&policy));
+    CHECK_OK(
+        srtp_policy_set_ssrc(policy, (srtp_ssrc_t){ ssrc_specific, ssrc }));
+    CHECK_OK(srtp_policy_set_profile(policy, srtp_profile_aes128_cm_sha1_80));
+    CHECK_OK(policy_set_key(policy, test_key));
+    key_lifetime_check_installed_limits(policy, ssrc, default_lifetime,
+                                        default_lifetime);
+
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, NULL, 0, rtp_max_lifetime,
+                                          rtcp_max_lifetime));
+    key_lifetime_check_installed_limits(policy, ssrc, rtp_max_lifetime,
+                                        rtcp_max_lifetime);
+
+    CHECK_OK(
+        srtp_policy_set_key_lifetime(policy, NULL, 0, rtp_max_lifetime, 1));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, NULL, 0, 0, 0));
+    key_lifetime_check_installed_limits(policy, ssrc, default_lifetime,
+                                        default_lifetime);
+
+    srtp_policy_destroy(policy);
+    return srtp_err_status_ok;
+}
+
+static void key_lifetime_expect_protect(srtp_t sender,
+                                        bool rtcp,
+                                        uint16_t seq,
+                                        srtp_err_status_t expected)
+{
+    const uint32_t ssrc = 0xdecafbad;
+    size_t packet_len;
+    uint8_t *packet = rtcp
+                          ? create_rtcp_test_packet(28, ssrc, &packet_len, NULL)
+                          : create_rtp_test_packet(28, ssrc, seq, seq, false,
+                                                   &packet_len, NULL);
+    if (rtcp) {
+        CHECK_RETURN(call_srtp_protect_rtcp(sender, packet, &packet_len, 0),
+                     expected);
+    } else {
+        CHECK_RETURN(call_srtp_protect(sender, packet, &packet_len, 0),
+                     expected);
+    }
+    free(packet);
+}
+
+static void key_lifetime_check_budget(srtp_policy_t policy,
+                                      bool rtcp,
+                                      uint64_t lifetime)
+{
+    srtp_t sender;
+    const uint8_t missing_mki[TEST_MKI_ID_SIZE] = { 0xff, 0xff, 0xff, 0xff };
+    uint16_t packets = lifetime == 0 ? 4 : (uint16_t)lifetime;
+
+    /* A rejected setter must leave the last successful settings in place. */
+    CHECK_RETURN(srtp_policy_set_key_lifetime(policy, missing_mki,
+                                              sizeof(missing_mki), 1, 1),
+                 srtp_err_status_bad_param);
+    CHECK_RETURN(srtp_policy_set_key_lifetime(policy, test_mki_id,
+                                              TEST_MKI_ID_SIZE, 1,
+                                              ((uint64_t)1 << 31) + 1),
+                 srtp_err_status_bad_param);
+    CHECK_OK(srtp_create(&sender, policy));
+    key_lifetime_reset_events();
+    for (uint16_t seq = 1; seq <= packets; seq++) {
+        key_lifetime_expect_protect(sender, rtcp, seq, srtp_err_status_ok);
+    }
+    CHECK(key_lifetime_soft_events == 0);
+    CHECK(key_lifetime_hard_events == (lifetime == 0 ? 0 : 1));
+
+    if (lifetime == 0) {
+        /* The session keeps the defaults that were installed with the key. */
+        CHECK_OK(srtp_policy_set_key_lifetime(
+            policy, test_mki_id, TEST_MKI_ID_SIZE, rtcp ? 0 : 5, rtcp ? 5 : 0));
+        CHECK_OK(srtp_update(sender, policy));
+        for (uint16_t seq = 5; seq <= 6; seq++) {
+            key_lifetime_expect_protect(sender, rtcp, seq, srtp_err_status_ok);
+        }
+        CHECK(key_lifetime_hard_events == 0);
+        CHECK_OK(srtp_dealloc(sender));
+        return;
+    }
+
+    /* Either exhausted count expires the key for both protocols. */
+    key_lifetime_expect_protect(sender, false, packets + 1,
+                                srtp_err_status_key_expired);
+    key_lifetime_expect_protect(sender, true, packets + 1,
+                                srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+}
+
+static void srtp_test_key_lifetime_setter_limits(void)
+{
+    test_master_key_t *keys[1] = { &master_key_1 };
+    const uint64_t lifetimes[][2] = {
+        { 0, 2 }, /* replace defaults */
+        { 2, 4 }, /* raise the limit */
+        { 4, 2 }, /* lower it */
+        { 2, 0 }, /* restore defaults */
+    };
+
+    for (size_t protocol = 0; protocol < 2; protocol++) {
+        bool rtcp = protocol != 0;
+        /* The last successful setter replaces the configured lifetime. */
+        for (size_t i = 0; i < sizeof(lifetimes) / sizeof(lifetimes[0]); i++) {
+            srtp_policy_t policy;
+            uint64_t before = lifetimes[i][0];
+            uint64_t after = lifetimes[i][1];
+
+            CHECK_OK(key_lifetime_create_mki_policy(&policy, keys, 1));
+            CHECK_OK(srtp_policy_set_key_lifetime(
+                policy, test_mki_id, TEST_MKI_ID_SIZE, rtcp ? 0 : before,
+                rtcp ? before : 0));
+            CHECK_OK(srtp_policy_set_key_lifetime(
+                policy, test_mki_id, TEST_MKI_ID_SIZE, rtcp ? 0 : after,
+                rtcp ? after : 0));
+            key_lifetime_check_budget(policy, rtcp, after);
+            srtp_policy_destroy(policy);
+        }
+    }
+}
+
+static void srtp_test_key_lifetime_expired_template(bool rtcp)
+{
+    srtp_t sender;
+    srtp_policy_t policy;
+    const uint32_t used_ssrc = 0xdecaf001;
+    const uint32_t new_ssrc = 0xdecaf002;
+    size_t packet_len;
+
+    CHECK_OK(key_lifetime_create_mki_policy(&policy, test_keys, 2));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 2, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+
+    key_lifetime_reset_events();
+    key_lifetime_protect_rtp_mki(sender, used_ssrc, 1, 1);
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 1, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+    CHECK(key_lifetime_hard_events == 0);
+
+    key_lifetime_protect_rtp_mki(sender, used_ssrc, 2, 1);
+    CHECK(key_lifetime_hard_events == 1);
+
+    /* Reject the first packet for this SSRC before registering it. */
+    if (rtcp) {
+        uint8_t *packet =
+            create_rtcp_test_packet(28, new_ssrc, &packet_len, NULL);
+        CHECK_RETURN(call_srtp_protect_rtcp(sender, packet, &packet_len, 1),
+                     srtp_err_status_key_expired);
+        free(packet);
+    } else {
+        key_lifetime_expect_protect_rtp_mki(sender, new_ssrc, 1, 1,
+                                            srtp_err_status_key_expired);
+    }
+    CHECK(srtp_get_stream(sender, htonl(new_ssrc)) == NULL);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK(key_lifetime_hard_event_ssrc == used_ssrc);
+    CHECK(key_lifetime_mki_status == srtp_err_status_ok);
+    CHECK(key_lifetime_mki_len == TEST_MKI_ID_SIZE);
+    CHECK(memcmp(key_lifetime_mki, test_mki_id_2, TEST_MKI_ID_SIZE) == 0);
+
+    key_lifetime_protect_rtp_mki(sender, new_ssrc, 1, 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK_OK(srtp_dealloc(sender));
+}
+
+srtp_err_status_t srtp_test_key_lifetime_mki(void)
+{
+    srtp_t sender;
+    srtp_policy_t policy;
+    const uint32_t ssrc = 0xdecafbad;
+    test_master_key_t *reversed_keys[2] = { &master_key_2, &master_key_1 };
+    test_master_key_t *second_key_only[1] = { &master_key_2 };
+    uint16_t seq;
+
+    srtp_test_key_lifetime_setter_limits();
+    srtp_test_key_lifetime_expired_template(false);
+    srtp_test_key_lifetime_expired_template(true);
+
+    /* each master key is given its own budget and expires on its own */
+    CHECK_OK(key_lifetime_create_mki_policy(&policy, test_keys, 2));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          2, 0));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 4, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    seq = 1;
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+    CHECK(key_lifetime_hard_events == 1);
+    CHECK(key_lifetime_mki_status == srtp_err_status_ok);
+    CHECK(key_lifetime_mki_len == TEST_MKI_ID_SIZE);
+    CHECK(memcmp(key_lifetime_mki, test_mki_id, TEST_MKI_ID_SIZE) == 0);
+    CHECK(key_lifetime_copy_status == srtp_err_status_bad_param);
+    key_lifetime_expect_protect_rtp_mki(sender, ssrc, seq++, 0,
+                                        srtp_err_status_key_expired);
+
+    for (size_t i = 0; i < 4; i++) {
+        key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 1);
+    }
+    CHECK(key_lifetime_hard_events == 2);
+    key_lifetime_expect_protect_rtp_mki(sender, ssrc, seq++, 1,
+                                        srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* usage follows the master key when an update reorders the keys */
+    CHECK_OK(key_lifetime_create_mki_policy(&policy, test_keys, 2));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          4, 0));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 4, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    seq = 1;
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+
+    CHECK_OK(key_lifetime_create_mki_policy(&policy, reversed_keys, 2));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          4, 0));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 4, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    /* the key already used sits at index 1 now and has two packets left */
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 1);
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 1);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp_mki(sender, ssrc, seq++, 1,
+                                        srtp_err_status_key_expired);
+
+    /* while the key that was never used kept its full budget */
+    for (size_t i = 0; i < 4; i++) {
+        key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+    }
+    CHECK(key_lifetime_hard_events == 2);
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* dropping a master key does not reset the budget of the one kept */
+    CHECK_OK(key_lifetime_create_mki_policy(&policy, test_keys, 2));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id, TEST_MKI_ID_SIZE,
+                                          4, 0));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 4, 0));
+    CHECK_OK(srtp_create(&sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_reset_events();
+    seq = 1;
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 1);
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 1);
+
+    CHECK_OK(key_lifetime_create_mki_policy(&policy, second_key_only, 1));
+    CHECK_OK(srtp_policy_set_key_lifetime(policy, test_mki_id_2,
+                                          TEST_MKI_ID_SIZE, 4, 0));
+    CHECK_OK(srtp_update(sender, policy));
+    srtp_policy_destroy(policy);
+
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+    key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+    CHECK(key_lifetime_hard_events == 1);
+    key_lifetime_expect_protect_rtp_mki(sender, ssrc, seq++, 0,
+                                        srtp_err_status_key_expired);
+    CHECK(key_lifetime_hard_events == 1);
+
+    CHECK_OK(srtp_dealloc(sender));
+
+    /* Replacing an MKI preserves both partially used and exhausted budgets. */
+    for (size_t used = 2; used <= 4; used += 2) {
+        uint8_t mki_a[TEST_MKI_ID_SIZE] = { 0x01, 0x02, 0x03, 0x04 };
+        uint8_t mki_b[TEST_MKI_ID_SIZE] = { 0x05, 0x06, 0x07, 0x08 };
+        test_master_key_t same_a = { test_key, mki_a };
+        test_master_key_t same_b = { test_key, mki_b };
+        test_master_key_t *first_only[1] = { &same_a };
+        test_master_key_t *second_only[1] = { &same_b };
+
+        CHECK_OK(key_lifetime_create_mki_policy(&policy, first_only, 1));
+        CHECK_OK(
+            srtp_policy_set_key_lifetime(policy, mki_a, sizeof(mki_a), 4, 0));
+        CHECK_OK(srtp_create(&sender, policy));
+        srtp_policy_destroy(policy);
+
+        key_lifetime_reset_events();
+        seq = 1;
+        for (size_t i = 0; i < used; i++) {
+            key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+        }
+        CHECK(key_lifetime_hard_events == (used == 4 ? 1 : 0));
+
+        CHECK_OK(key_lifetime_create_mki_policy(&policy, second_only, 1));
+        CHECK_OK(
+            srtp_policy_set_key_lifetime(policy, mki_b, sizeof(mki_b), 4, 0));
+        CHECK_OK(srtp_update(sender, policy));
+        srtp_policy_destroy(policy);
+        CHECK(key_lifetime_hard_events == (used == 4 ? 1 : 0));
+
+        while (seq <= 4) {
+            key_lifetime_protect_rtp_mki(sender, ssrc, seq++, 0);
+        }
+        CHECK(key_lifetime_soft_events == 0);
+        CHECK(key_lifetime_hard_events == 1);
+        if (used < 4) {
+            CHECK(key_lifetime_mki_status == srtp_err_status_ok);
+            CHECK(key_lifetime_mki_len == sizeof(mki_b));
+            CHECK(memcmp(key_lifetime_mki, mki_b, sizeof(mki_b)) == 0);
+        }
+
+        key_lifetime_expect_protect_rtp_mki(sender, ssrc, seq++, 0,
+                                            srtp_err_status_key_expired);
+        CHECK(key_lifetime_hard_events == 1);
+        CHECK_OK(srtp_dealloc(sender));
+    }
+
+    CHECK_OK(srtp_install_event_handler(NULL));
 
     return srtp_err_status_ok;
 }

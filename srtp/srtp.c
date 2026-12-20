@@ -372,6 +372,33 @@ unsigned int srtp_get_version(void)
     return rv;
 }
 
+static void srtp_key_expiry_group_retain(srtp_key_expiry_group_t *group)
+{
+    if (group != NULL) {
+        group->ref_count += 1;
+    }
+}
+
+/* drops one reference, and unlinks and frees the group at zero */
+static void srtp_key_expiry_group_release(srtp_key_expiry_group_t *group)
+{
+    if (group == NULL) {
+        return;
+    }
+
+    if (group->ref_count > 1) {
+        group->ref_count -= 1;
+        return;
+    }
+
+    *group->pprev = group->next;
+    if (group->next != NULL) {
+        group->next->pprev = group->pprev;
+    }
+    octet_string_set_to_zero(group, sizeof(*group));
+    srtp_crypto_free(group);
+}
+
 static srtp_err_status_t srtp_stream_dealloc(
     srtp_stream_ctx_t *stream,
     const srtp_stream_ctx_t *stream_template)
@@ -476,16 +503,8 @@ static srtp_err_status_t srtp_stream_dealloc(
                 session_keys->mki_id = NULL;
             }
 
-            /*
-             * deallocate key usage limit, if it is not the same as that in
-             * template
-             */
-            if (template_session_keys &&
-                session_keys->limit == template_session_keys->limit) {
-                /* do nothing */
-            } else if (session_keys->limit) {
-                srtp_crypto_free(session_keys->limit);
-            }
+            srtp_key_expiry_group_release(session_keys->expiry_group);
+            session_keys->expiry_group = NULL;
         }
         srtp_crypto_free(stream->session_keys);
     }
@@ -558,11 +577,9 @@ static srtp_err_status_t srtp_stream_alloc(srtp_stream_ctx_t **str_ptr,
     srtp_session_keys_t *session_keys = NULL;
 
     /*
-     * This function allocates the stream context, rtp and rtcp ciphers
-     * and auth functions, and key limit structure.  If there is a
-     * failure during allocation, we free all previously allocated
-     * memory and return a failure code.  The code could probably
-     * be improved, but it works and should be clear.
+     * Allocate the stream context, RTP and RTCP ciphers, and authentication
+     * functions. Free previously allocated resources on failure.
+     * Key lifetime groups are attached after stream initialization.
      */
 
     /* allocate srtp stream and set str_ptr */
@@ -639,14 +656,7 @@ static srtp_err_status_t srtp_stream_alloc(srtp_stream_ctx_t **str_ptr,
         }
 
         session_keys->mki_id = NULL;
-
-        /* allocate key limit structure */
-        session_keys->limit = (srtp_key_limit_ctx_t *)srtp_crypto_alloc(
-            sizeof(srtp_key_limit_ctx_t));
-        if (session_keys->limit == NULL) {
-            srtp_stream_dealloc(str, NULL);
-            return srtp_err_status_alloc_fail;
-        }
+        session_keys->expiry_group = NULL;
     }
 
     if (p->enc_xtn_hdr_count > 0) {
@@ -709,14 +719,6 @@ static srtp_err_status_t srtp_stream_alloc(srtp_stream_ctx_t **str_ptr,
     return srtp_err_status_ok;
 }
 
-/*
- * srtp_stream_clone(stream_template, new) allocates a new stream and
- * initializes it using the cipher and auth of the stream_template
- *
- * the only unique data in a cloned stream is the replay database and
- * the SSRC
- */
-
 static size_t srtp_replay_word_count(size_t bit_length)
 {
     return bit_length / 32;
@@ -757,6 +759,10 @@ static void srtp_rdbx_carry_over(srtp_rdbx_t *rdbx, const srtp_rdbx_t *old_rdbx)
     }
 }
 
+/*
+ * A clone has its own SSRC and replay databases. It shares the cipher,
+ * authentication contexts, and key lifetime accounting with the template.
+ */
 static srtp_err_status_t srtp_stream_clone(
     const srtp_stream_ctx_t *stream_template,
     uint32_t ssrc,
@@ -818,14 +824,8 @@ static srtp_err_status_t srtp_stream_clone(
         memcpy(session_keys->c_salt, template_session_keys->c_salt,
                SRTP_AEAD_SALT_LEN);
 
-        /* set key limit to point to that of the template */
-        status = srtp_key_limit_clone(template_session_keys->limit,
-                                      &session_keys->limit);
-        if (status) {
-            srtp_stream_dealloc(*str_ptr, stream_template);
-            *str_ptr = NULL;
-            return status;
-        }
+        session_keys->expiry_group = template_session_keys->expiry_group;
+        srtp_key_expiry_group_retain(session_keys->expiry_group);
     }
 
     str->use_mki = stream_template->use_mki;
@@ -1251,9 +1251,6 @@ srtp_err_status_t srtp_stream_init_keys(srtp_session_keys_t *session_keys,
      * be part of srtp_policy_t.
      */
 
-    /* initialize key limit to maximum value */
-    srtp_key_limit_set(session_keys->limit, 0xffffffffffffLL);
-
     if (mki_size != 0) {
         if (master_key->mki_id_len == 0 || master_key->mki_id_len != mki_size) {
             return srtp_err_status_bad_param;
@@ -1658,7 +1655,6 @@ srtp_err_status_t srtp_stream_init_all_master_keys(srtp_stream_ctx_t *srtp,
         }
 
         session_keys = &srtp->session_keys[0];
-        srtp_key_limit_set(session_keys->limit, 0xffffffffffffLL);
 
         status = srtp_cipher_init(session_keys->rtp_cipher, NULL);
         if (status) {
@@ -1888,6 +1884,129 @@ static void srtp_handle_event(srtp_ctx_t *ctx,
     srtp_active_event = &data;
     srtp_event_handler(&data.pub);
     srtp_active_event = outer_event;
+}
+
+static srtp_key_limit_direction_t *srtp_key_limits_for_direction(
+    const srtp_session_keys_t *keys,
+    direction_t direction)
+{
+    srtp_key_expiry_group_t *group = keys->expiry_group;
+    if (group == NULL) {
+        return NULL;
+    }
+
+    return direction == dir_srtp_sender ? &group->send : &group->receive;
+}
+
+static bool srtp_key_is_expired(const srtp_session_keys_t *keys,
+                                direction_t direction)
+{
+    const srtp_key_limit_direction_t *limits =
+        srtp_key_limits_for_direction(keys, direction);
+    return limits != NULL && limits->expired;
+}
+
+/* Charge successful operations after any replay update or clone. */
+static srtp_err_status_t srtp_finish_key_use(srtp_ctx_t *ctx,
+                                             const srtp_stream_ctx_t *stream,
+                                             uint32_t ssrc,
+                                             const srtp_session_keys_t *keys,
+                                             direction_t direction,
+                                             bool rtcp,
+                                             srtp_err_status_t status)
+{
+    if (status != srtp_err_status_ok) {
+        return status;
+    }
+
+    srtp_key_limit_direction_t *limits =
+        srtp_key_limits_for_direction(keys, direction);
+    if (limits == NULL) {
+        return status;
+    }
+
+    srtp_key_limit_t limit = rtcp ? &limits->rtcp_limit : &limits->rtp_limit;
+    switch (srtp_key_limit_update(limit)) {
+    case srtp_key_event_normal:
+        break;
+    case srtp_key_event_soft_limit:
+        srtp_handle_event(ctx, stream, ssrc, event_key_soft_limit, keys);
+        break;
+    case srtp_key_event_hard_limit:
+        /* Both protocols share expiry within this direction. */
+        limits->expired = true;
+        srtp_handle_event(ctx, stream, ssrc, event_key_hard_limit, keys);
+        break;
+    }
+    return status;
+}
+
+static bool srtp_key_expiry_group_matches(const srtp_key_expiry_group_t *group,
+                                          const srtp_session_keys_t *keys,
+                                          const srtp_master_key_t *master_key)
+{
+    return group->key_len == master_key->key_len &&
+           group->salt_len == master_key->salt_len &&
+           srtp_octet_string_equal(group->salt, keys->salt,
+                                   SRTP_AEAD_SALT_LEN) &&
+           srtp_octet_string_equal(group->c_salt, keys->c_salt,
+                                   SRTP_AEAD_SALT_LEN);
+}
+
+/*
+ * Install limits when the first stream attaches the key. Later streams and
+ * same-key updates inherit the group's limits and usage. Unkeyed NULL/NULL
+ * policies have no master keys to attach.
+ */
+static srtp_err_status_t srtp_session_attach_key_limits(
+    srtp_t session,
+    srtp_stream_t stream,
+    const srtp_policy_t policy)
+{
+    for (size_t i = 0; i < policy->num_master_keys; i++) {
+        const srtp_master_key_t *master_key = &policy->master_keys[i];
+        srtp_session_keys_t *keys = &stream->session_keys[i];
+        srtp_key_expiry_group_t *group;
+
+        for (group = session->expiry_groups; group != NULL;
+             group = group->next) {
+            if (srtp_key_expiry_group_matches(group, keys, master_key)) {
+                break;
+            }
+        }
+
+        if (group != NULL) {
+            srtp_key_expiry_group_retain(group);
+        } else {
+            group = (srtp_key_expiry_group_t *)srtp_crypto_alloc(
+                sizeof(srtp_key_expiry_group_t));
+            if (group == NULL) {
+                return srtp_err_status_alloc_fail;
+            }
+            group->ref_count = 1;
+            group->key_len = master_key->key_len;
+            group->salt_len = master_key->salt_len;
+            memcpy(group->salt, keys->salt, SRTP_AEAD_SALT_LEN);
+            memcpy(group->c_salt, keys->c_salt, SRTP_AEAD_SALT_LEN);
+            group->send.rtp_limit.limit = master_key->rtp_lifetime == 0
+                                              ? srtp_default_key_lifetime()
+                                              : master_key->rtp_lifetime;
+            group->send.rtcp_limit.limit = master_key->rtcp_lifetime == 0
+                                               ? srtp_default_key_lifetime()
+                                               : master_key->rtcp_lifetime;
+            group->receive = group->send;
+
+            group->next = session->expiry_groups;
+            if (group->next != NULL) {
+                group->next->pprev = &group->next;
+            }
+            group->pprev = &session->expiry_groups;
+            session->expiry_groups = group;
+        }
+        keys->expiry_group = group;
+    }
+
+    return srtp_err_status_ok;
 }
 
 /*
@@ -2222,8 +2341,7 @@ static srtp_err_status_t srtp_get_est_pkt_index(const srtp_hdr_t *hdr,
  * which currently supports AES-GCM encryption.  All packets are
  * encrypted and authenticated.
  */
-static srtp_err_status_t srtp_protect_aead(srtp_ctx_t *ctx,
-                                           srtp_stream_ctx_t *stream,
+static srtp_err_status_t srtp_protect_aead(srtp_stream_ctx_t *stream,
                                            const uint8_t *rtp,
                                            size_t rtp_len,
                                            uint8_t *srtp,
@@ -2243,25 +2361,6 @@ static srtp_err_status_t srtp_protect_aead(srtp_ctx_t *ctx,
     uint32_t rcc_roc = 0; /* sender's ROC carried on ROC-carrying packets */
 
     debug_print0(mod_srtp, "function srtp_protect_aead");
-
-    /*
-     * update the key usage limit, and check it to make sure that we
-     * didn't just hit either the soft limit or the hard limit, and call
-     * the event handler if we hit either.
-     */
-    switch (srtp_key_limit_update(session_keys->limit)) {
-    case srtp_key_event_normal:
-        break;
-    case srtp_key_event_hard_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_hard_limit,
-                          session_keys);
-        return srtp_err_status_key_expired;
-    case srtp_key_event_soft_limit:
-    default:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_soft_limit,
-                          session_keys);
-        break;
-    }
 
     /* get tag length from stream */
     tag_len = srtp_auth_get_tag_length(session_keys->rtp_auth);
@@ -2594,26 +2693,6 @@ static srtp_err_status_t srtp_unprotect_aead(srtp_ctx_t *ctx,
         memcpy(rtp, srtp, enc_start);
     }
 
-    /*
-     * update the key usage limit, and check it to make sure that we
-     * didn't just hit either the soft limit or the hard limit, and call
-     * the event handler if we hit either.
-     */
-    switch (srtp_key_limit_update(session_keys->limit)) {
-    case srtp_key_event_normal:
-        break;
-    case srtp_key_event_soft_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_soft_limit,
-                          session_keys);
-        break;
-    case srtp_key_event_hard_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_hard_limit,
-                          session_keys);
-        return srtp_err_status_key_expired;
-    default:
-        break;
-    }
-
     if (cryptex_inuse) {
         status = srtp_cryptex_unprotect(cryptex_inplace, hdr, rtp,
                                         session_keys->rtp_cipher);
@@ -2717,6 +2796,65 @@ static srtp_err_status_t srtp_unprotect_aead(srtp_ctx_t *ctx,
     return srtp_err_status_ok;
 }
 
+static srtp_err_status_t srtp_get_stream_for_protect(
+    srtp_ctx_t *ctx,
+    uint32_t ssrc,
+    size_t mki_index,
+    srtp_stream_ctx_t **stream_out,
+    srtp_session_keys_t **session_keys)
+{
+    srtp_stream_ctx_t *stream = srtp_get_stream(ctx, ssrc);
+    bool from_template = stream == NULL;
+    if (from_template) {
+        stream = ctx->stream_template;
+        if (stream == NULL || stream->direction == dir_srtp_receiver) {
+            return srtp_err_status_no_ctx;
+        }
+    }
+
+    if (stream->direction == dir_srtp_receiver) {
+        srtp_handle_event(ctx, stream, ssrc, event_ssrc_collision, NULL);
+        return srtp_err_status_direction_mismatch;
+    }
+
+    srtp_err_status_t status =
+        srtp_get_session_keys(stream, mki_index, session_keys);
+    if (status) {
+        return status;
+    }
+
+    /* Check the shared key before registering an SSRC or claiming direction. */
+    if (srtp_key_is_expired(*session_keys, dir_srtp_sender)) {
+        return srtp_err_status_key_expired;
+    }
+
+    if (from_template) {
+        srtp_stream_ctx_t *stream_template = stream;
+        status = srtp_stream_clone(stream_template, ssrc, &stream);
+        if (status) {
+            return status;
+        }
+
+        status = srtp_insert_or_dealloc_stream(ctx->stream_list, stream,
+                                               stream_template);
+        if (status) {
+            return status;
+        }
+
+        status = srtp_get_session_keys(stream, mki_index, session_keys);
+        if (status) {
+            return status;
+        }
+    }
+
+    if (stream->direction == dir_unknown) {
+        stream->direction = dir_srtp_sender;
+    }
+
+    *stream_out = stream;
+    return srtp_err_status_ok;
+}
+
 srtp_err_status_t srtp_protect(srtp_t ctx,
                                const uint8_t *rtp,
                                size_t rtp_len,
@@ -2751,96 +2889,17 @@ srtp_err_status_t srtp_protect(srtp_t ctx,
         return srtp_err_status_bad_param;
     }
 
-    /*
-     * look up ssrc in srtp_stream list, and process the packet with
-     * the appropriate stream.  if we haven't seen this stream before,
-     * there's a template key for this srtp_session, and the cipher
-     * supports key-sharing, then we assume that a new stream using
-     * that key has just started up
-     */
-    stream = srtp_get_stream(ctx, hdr->ssrc);
-    if (stream == NULL) {
-        if (ctx->stream_template != NULL) {
-            if (ctx->stream_template->direction == dir_srtp_receiver) {
-                return srtp_err_status_no_ctx;
-            }
-
-            srtp_stream_ctx_t *new_stream;
-
-            /* allocate and initialize a new stream */
-            status =
-                srtp_stream_clone(ctx->stream_template, hdr->ssrc, &new_stream);
-            if (status) {
-                return status;
-            }
-
-            /* add new stream to the list */
-            status = srtp_insert_or_dealloc_stream(ctx->stream_list, new_stream,
-                                                   ctx->stream_template);
-            if (status) {
-                return status;
-            }
-
-            /* set direction to outbound */
-            new_stream->direction = dir_srtp_sender;
-
-            /* set stream (the pointer used in this function) */
-            stream = new_stream;
-        } else {
-            /* no template stream, so we return an error */
-            return srtp_err_status_no_ctx;
-        }
-    }
-
-    /*
-     * verify that stream is for sending traffic - this check will
-     * detect SSRC collisions, since a stream that appears in both
-     * srtp_protect() and srtp_unprotect() will fail this test in one of
-     * those functions.
-     */
-
-    if (stream->direction != dir_srtp_sender) {
-        if (stream->direction == dir_unknown) {
-            stream->direction = dir_srtp_sender;
-        } else {
-            srtp_handle_event(ctx, stream, stream->ssrc, event_ssrc_collision,
-                              NULL);
-            return srtp_err_status_direction_mismatch;
-        }
-    }
-
-    status = srtp_get_session_keys(stream, mki_index, &session_keys);
+    status = srtp_get_stream_for_protect(ctx, hdr->ssrc, mki_index, &stream,
+                                         &session_keys);
     if (status) {
         return status;
     }
 
-    /*
-     * Check if this is an AEAD stream (GCM mode).  If so, then dispatch
-     * the request to our AEAD handler.
-     */
     if (srtp_rtp_uses_aead(session_keys)) {
-        return srtp_protect_aead(ctx, stream, rtp, rtp_len, srtp, srtp_len,
-                                 session_keys);
-    }
-
-    /*
-     * update the key usage limit, and check it to make sure that we
-     * didn't just hit either the soft limit or the hard limit, and call
-     * the event handler if we hit either.
-     */
-    switch (srtp_key_limit_update(session_keys->limit)) {
-    case srtp_key_event_normal:
-        break;
-    case srtp_key_event_soft_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_soft_limit,
-                          session_keys);
-        break;
-    case srtp_key_event_hard_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_hard_limit,
-                          session_keys);
-        return srtp_err_status_key_expired;
-    default:
-        break;
+        status = srtp_protect_aead(stream, rtp, rtp_len, srtp, srtp_len,
+                                   session_keys);
+        return srtp_finish_key_use(ctx, stream, stream->ssrc, session_keys,
+                                   dir_srtp_sender, false, status);
     }
 
     /* RCC carries the ROC when the RTP sequence number is 0 modulo R. */
@@ -3067,7 +3126,8 @@ srtp_err_status_t srtp_protect(srtp_t ctx,
     /* increate the packet length by the mki size if used */
     *srtp_len += stream->mki_size;
 
-    return srtp_err_status_ok;
+    return srtp_finish_key_use(ctx, stream, stream->ssrc, session_keys,
+                               dir_srtp_sender, false, srtp_err_status_ok);
 }
 
 srtp_err_status_t srtp_unprotect(srtp_t ctx,
@@ -3116,7 +3176,8 @@ srtp_err_status_t srtp_unprotect(srtp_t ctx,
      * supports key-sharing, then we assume that a new stream using
      * that key has just started up
      */
-    stream = srtp_get_stream(ctx, hdr->ssrc);
+    uint32_t ssrc = hdr->ssrc;
+    stream = srtp_get_stream(ctx, ssrc);
     if (stream == NULL) {
         if (ctx->stream_template != NULL) {
             if (ctx->stream_template->direction == dir_srtp_sender) {
@@ -3125,7 +3186,7 @@ srtp_err_status_t srtp_unprotect(srtp_t ctx,
 
             stream = ctx->stream_template;
             debug_print(mod_srtp, "using provisional stream (SSRC: 0x%08x)",
-                        (unsigned int)ntohl(hdr->ssrc));
+                        (unsigned int)ntohl(ssrc));
             from_template = true;
         } else {
             /*
@@ -3163,6 +3224,21 @@ srtp_err_status_t srtp_unprotect(srtp_t ctx,
         return srtp_err_status_direction_mismatch;
     }
 
+    /*
+     * Determine which session keys the packet selects before checking
+     * expiry or replay. The bytes after the MKI depend on the RCC mode
+     * and whether this packet carries the ROC.
+     */
+    status = srtp_get_session_keys_for_rtp_packet(stream, srtp, srtp_len,
+                                                  rcc_carry, &session_keys);
+    if (status) {
+        return status;
+    }
+
+    if (srtp_key_is_expired(session_keys, dir_srtp_receiver)) {
+        return srtp_err_status_key_expired;
+    }
+
     if (from_template || rcc_carry || stream->rcc_mode == srtp_rcc_mode_3) {
         /*
          * set estimated packet index to sequence number from header,
@@ -3195,23 +3271,15 @@ srtp_err_status_t srtp_unprotect(srtp_t ctx,
     debug_print(mod_srtp, "estimated u_packet index: %016" PRIx64, est);
 
     /*
-     * Determine if MKI is being used and what session keys should be used.
-     * How many octets trail the MKI depends on the RCC mode and on whether
-     * this packet carries the ROC, so the lookup is told which it is.
-     */
-    status = srtp_get_session_keys_for_rtp_packet(stream, srtp, srtp_len,
-                                                  rcc_carry, &session_keys);
-    if (status) {
-        return status;
-    }
-
-    /*
      * Check if this is an AEAD stream (GCM mode).  If so, then dispatch
      * the request to our AEAD handler.
      */
     if (srtp_rtp_uses_aead(session_keys)) {
-        return srtp_unprotect_aead(ctx, stream, delta, est, srtp, srtp_len, rtp,
-                                   rtp_len, session_keys, advance_packet_index);
+        status =
+            srtp_unprotect_aead(ctx, stream, delta, est, srtp, srtp_len, rtp,
+                                rtp_len, session_keys, advance_packet_index);
+        return srtp_finish_key_use(ctx, stream, ssrc, session_keys,
+                                   dir_srtp_receiver, false, status);
     }
 
     tag_len = srtp_rtp_post_mki_len(stream, session_keys, rcc_carry);
@@ -3383,26 +3451,6 @@ srtp_err_status_t srtp_unprotect(srtp_t ctx,
         }
     }
 
-    /*
-     * update the key usage limit, and check it to make sure that we
-     * didn't just hit either the soft limit or the hard limit, and call
-     * the event handler if we hit either.
-     */
-    switch (srtp_key_limit_update(session_keys->limit)) {
-    case srtp_key_event_normal:
-        break;
-    case srtp_key_event_soft_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_soft_limit,
-                          session_keys);
-        break;
-    case srtp_key_event_hard_limit:
-        srtp_handle_event(ctx, stream, stream->ssrc, event_key_hard_limit,
-                          session_keys);
-        return srtp_err_status_key_expired;
-    default:
-        break;
-    }
-
     if (hdr->x == 1 && session_keys->rtp_xtn_hdr_cipher && !cryptex_inuse) {
         /* extensions header encryption RFC 6904 */
         status = srtp_process_header_encryption(
@@ -3493,7 +3541,8 @@ srtp_err_status_t srtp_unprotect(srtp_t ctx,
 
     *rtp_len = enc_start + enc_octet_len;
 
-    return srtp_err_status_ok;
+    return srtp_finish_key_use(ctx, stream, ssrc, session_keys,
+                               dir_srtp_receiver, false, srtp_err_status_ok);
 }
 
 srtp_err_status_t srtp_init(void)
@@ -3609,6 +3658,12 @@ srtp_err_status_t srtp_stream_add(srtp_t session, const srtp_policy_t policy)
         return status;
     }
 
+    status = srtp_session_attach_key_limits(session, tmp, policy);
+    if (status) {
+        srtp_stream_dealloc(tmp, NULL);
+        return status;
+    }
+
     /*
      * set the head of the stream list or the template to point to the
      * stream that we've just alloced and init'ed, depending on whether
@@ -3677,6 +3732,7 @@ srtp_err_status_t srtp_create(srtp_t *session, /* handle for session     */
 
     ctx->stream_template = NULL;
     ctx->stream_list = NULL;
+    ctx->expiry_groups = NULL;
     ctx->user_data = NULL;
 
     /* allocate stream list */
@@ -3908,6 +3964,17 @@ static srtp_err_status_t update_template_streams(srtp_t session,
         return status;
     }
     new_stream_template->direction = session->stream_template->direction;
+
+    /*
+     * An unchanged key joins the old template's group before the old
+     * template is released.
+     */
+    status =
+        srtp_session_attach_key_limits(session, new_stream_template, policy);
+    if (status) {
+        srtp_stream_dealloc(new_stream_template, NULL);
+        return status;
+    }
 
     /* allocate new stream list */
     status = srtp_stream_list_alloc(&new_stream_list);
@@ -4473,61 +4540,8 @@ srtp_err_status_t srtp_protect_rtcp(srtp_t ctx,
         return srtp_err_status_bad_param;
     }
 
-    /*
-     * look up ssrc in srtp_stream list, and process the packet with
-     * the appropriate stream.  if we haven't seen this stream before,
-     * there's only one key for this srtp_session, and the cipher
-     * supports key-sharing, then we assume that a new stream using
-     * that key has just started up
-     */
-    stream = srtp_get_stream(ctx, hdr->ssrc);
-    if (stream == NULL) {
-        if (ctx->stream_template != NULL) {
-            if (ctx->stream_template->direction == dir_srtp_receiver) {
-                return srtp_err_status_no_ctx;
-            }
-
-            srtp_stream_ctx_t *new_stream;
-
-            /* allocate and initialize a new stream */
-            status =
-                srtp_stream_clone(ctx->stream_template, hdr->ssrc, &new_stream);
-            if (status) {
-                return status;
-            }
-
-            /* add new stream to the list */
-            status = srtp_insert_or_dealloc_stream(ctx->stream_list, new_stream,
-                                                   ctx->stream_template);
-            if (status) {
-                return status;
-            }
-
-            /* set stream (the pointer used in this function) */
-            stream = new_stream;
-        } else {
-            /* no template stream, so we return an error */
-            return srtp_err_status_no_ctx;
-        }
-    }
-
-    /*
-     * verify that stream is for sending traffic - this check will
-     * detect SSRC collisions, since a stream that appears in both
-     * srtp_protect() and srtp_unprotect() will fail this test in one of
-     * those functions.
-     */
-    if (stream->direction != dir_srtp_sender) {
-        if (stream->direction == dir_unknown) {
-            stream->direction = dir_srtp_sender;
-        } else {
-            srtp_handle_event(ctx, stream, stream->ssrc, event_ssrc_collision,
-                              NULL);
-            return srtp_err_status_direction_mismatch;
-        }
-    }
-
-    status = srtp_get_session_keys(stream, mki_index, &session_keys);
+    status = srtp_get_stream_for_protect(ctx, hdr->ssrc, mki_index, &stream,
+                                         &session_keys);
     if (status) {
         return status;
     }
@@ -4538,8 +4552,10 @@ srtp_err_status_t srtp_protect_rtcp(srtp_t ctx,
      */
     if (session_keys->rtp_cipher->algorithm == SRTP_AES_GCM_128 ||
         session_keys->rtp_cipher->algorithm == SRTP_AES_GCM_256) {
-        return srtp_protect_rtcp_aead(stream, rtcp, rtcp_len, srtcp, srtcp_len,
-                                      session_keys);
+        status = srtp_protect_rtcp_aead(stream, rtcp, rtcp_len, srtcp,
+                                        srtcp_len, session_keys);
+        return srtp_finish_key_use(ctx, stream, stream->ssrc, session_keys,
+                                   dir_srtp_sender, true, status);
     }
 
     /* get tag length from stream context */
@@ -4692,7 +4708,8 @@ srtp_err_status_t srtp_protect_rtcp(srtp_t ctx,
     /* increase the packet by the mki_size */
     *srtcp_len += stream->mki_size;
 
-    return srtp_err_status_ok;
+    return srtp_finish_key_use(ctx, stream, stream->ssrc, session_keys,
+                               dir_srtp_sender, true, srtp_err_status_ok);
 }
 
 srtp_err_status_t srtp_unprotect_rtcp(srtp_t ctx,
@@ -4735,7 +4752,8 @@ srtp_err_status_t srtp_unprotect_rtcp(srtp_t ctx,
      * supports key-sharing, then we assume that a new stream using
      * that key has just started up
      */
-    stream = srtp_get_stream(ctx, hdr->ssrc);
+    uint32_t ssrc = hdr->ssrc;
+    stream = srtp_get_stream(ctx, ssrc);
     if (stream == NULL) {
         if (ctx->stream_template != NULL) {
             if (ctx->stream_template->direction == dir_srtp_sender) {
@@ -4746,7 +4764,7 @@ srtp_err_status_t srtp_unprotect_rtcp(srtp_t ctx,
 
             debug_print(mod_srtp,
                         "srtcp using provisional stream (SSRC: 0x%08x)",
-                        (unsigned int)ntohl(hdr->ssrc));
+                        (unsigned int)ntohl(ssrc));
         } else {
             /* no template stream, so we return an error */
             return srtp_err_status_no_ctx;
@@ -4785,14 +4803,20 @@ srtp_err_status_t srtp_unprotect_rtcp(srtp_t ctx,
         return srtp_err_status_bad_param;
     }
 
+    if (srtp_key_is_expired(session_keys, dir_srtp_receiver)) {
+        return srtp_err_status_key_expired;
+    }
+
     /*
      * Check if this is an AEAD stream (GCM mode).  If so, then dispatch
      * the request to our AEAD handler.
      */
     if (session_keys->rtp_cipher->algorithm == SRTP_AES_GCM_128 ||
         session_keys->rtp_cipher->algorithm == SRTP_AES_GCM_256) {
-        return srtp_unprotect_rtcp_aead(ctx, stream, srtcp, srtcp_len, rtcp,
-                                        rtcp_len, session_keys);
+        status = srtp_unprotect_rtcp_aead(ctx, stream, srtcp, srtcp_len, rtcp,
+                                          rtcp_len, session_keys);
+        return srtp_finish_key_use(ctx, stream, ssrc, session_keys,
+                                   dir_srtp_receiver, true, status);
     }
 
     sec_serv_confidentiality = stream->rtcp_services == sec_serv_conf ||
@@ -4987,7 +5011,8 @@ srtp_err_status_t srtp_unprotect_rtcp(srtp_t ctx,
     /* we've passed the authentication check, so add seq_num to the rdb */
     srtp_rdb_add_index(&stream->rtcp_rdb, seq_num);
 
-    return srtp_err_status_ok;
+    return srtp_finish_key_use(ctx, stream, ssrc, session_keys,
+                               dir_srtp_receiver, true, srtp_err_status_ok);
 }
 
 /*

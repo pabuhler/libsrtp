@@ -522,6 +522,90 @@ srtp_err_status_t srtp_policy_add_key(srtp_policy_t policy,
                                       size_t mki_len);
 
 /**
+ * @brief Set master-key packet lifetimes.
+ *
+ * @param policy policy handle.
+ * @param mki pointer to the MKI bytes identifying the configured master key.
+ *        Use NULL when MKI is disabled.
+ * @param mki_len MKI length in octets. Use 0 when MKI is disabled.
+ * @param rtp_lifetime SRTP packet limit for this key, up to 2^48.
+ *        Use 0 for the library default of 2^31.
+ * @param rtcp_lifetime SRTCP packet limit for this key, up to 2^31.
+ *        Use 0 for the library default of 2^31.
+ *
+ * This must be called after the corresponding key has been added with
+ * srtp_policy_add_key(). When MKI is enabled, mki_len must match the configured
+ * MKI length and mki must identify an existing entry. When MKI is disabled,
+ * NULL and 0 select the single configured key.
+ *
+ * Both limits default to 2^31 packets per direction. RFC 5764 sections
+ * 4.1.2 and 4.4 set this maximum for the AES-128-CM/HMAC-SHA1 and
+ * NULL/HMAC-SHA1 DTLS-SRTP profiles. RFC 6188 section 4 lists this default
+ * for the AES-192-CM and AES-256-CM suites (see reported erratum 8394).
+ *
+ * RFC 3711 section 8.2 and RFC 4568 section 6.2 use separate defaults of
+ * 2^48 packets for SRTP and 2^31 for SRTCP. RFC 7714 sections 12 and 14.2
+ * set those ceilings for AES-GCM. Applications must choose limits within
+ * the applicable profile and negotiated limits.
+ *
+ * This call replaces both policy values for the selected key. A session
+ * installs the limits when a stream or wildcard template first uses that
+ * master key and salt. Later streams and same-key updates inherit the
+ * installed limits, usage, and expiry even if the new policy supplies
+ * different limits or a different MKI.
+ *
+ * The session discards the limits, usage, and expiry when the last stream
+ * or template releases the key and salt. Reinstalling that material starts
+ * a new budget. The application must retain any usage history needed
+ * across installations and retire exhausted keys.
+ *
+ * Each master key and salt has separate SRTP and SRTCP counts for sending
+ * and receiving. All SSRCs in the session that use that key and salt share
+ * the counts, regardless of MKI. Packet indices and replay state are per
+ * SSRC. Reaching either protocol's limit expires the key for both protocols
+ * in the direction that reached the limit. The opposite direction keeps
+ * its own budget.
+ *
+ * Aggregation can trigger earlier rekeying than the per-SSRC counts in
+ * RFC 3711 sections 3.2.1 and 9.2. For per-SSRC packet accounting, use one
+ * libSRTP session per SSRC. The application coordinates rekeying across
+ * sessions sharing the master key when the first SSRC reaches its limit.
+ *
+ * Each protect or unprotect call that returns srtp_err_status_ok consumes
+ * one count, including successful sends with repeated RTP indices and
+ * successful operations using authentication-only profiles. Unkeyed
+ * NULL/NULL skips lifetime accounting. The caller must discard output from
+ * failed calls, and any packet-index or replay changes can persist.
+ *
+ * RFC 7714 section 10 limits AEAD invocations per instantiation to 2^48
+ * for SRTP and 2^31 for SRTCP. An invocation that fails authentication
+ * counts toward that ceiling. The packet budgets here count successful
+ * calls only.
+ *
+ * The successful call that exhausts a count reports event_key_hard_limit
+ * once for that direction and returns srtp_err_status_ok. A later call
+ * selecting the expired key in that direction returns
+ * srtp_err_status_key_expired before writing output. For SRTP and SRTCP
+ * unprotect, key expiry takes precedence over replay rejection.
+ *
+ * event_key_soft_limit is reported once per count when a successful call
+ * leaves a positive budget smaller than the lifetime divided by ten,
+ * rounded down. A call that exhausts a count reports only the hard limit.
+ * Key-limit events identify the triggering packet's SSRC and selected MKI.
+ *
+ * @return
+ *    - srtp_err_status_ok if lifetimes were accepted.
+ *    - srtp_err_status_bad_param if policy is NULL, no key is configured,
+ *      MKI arguments do not match the policy or identify a configured key,
+ *      or a lifetime exceeds the maximum for its protocol.
+ */
+srtp_err_status_t srtp_policy_set_key_lifetime(srtp_policy_t policy,
+                                               const uint8_t *mki,
+                                               size_t mki_len,
+                                               uint64_t rtp_lifetime,
+                                               uint64_t rtcp_lifetime);
+
+/**
  * @brief Remove all configured master keys from a policy.
  *
  * @param policy policy handle.
@@ -779,6 +863,8 @@ srtp_err_status_t srtp_shutdown(void);
  *    - srtp_err_status_buffer_small  the srtp buffer is too small for the SRTP
  * packet
  *    - srtp_err_status_direction_mismatch the stream is not a sender stream
+ *    - srtp_err_status_key_expired the selected master key has expired for
+ *      sending (see srtp_policy_set_key_lifetime()).
  *    - @e other                 failure in cryptographic mechanisms
  */
 srtp_err_status_t srtp_protect(srtp_t ctx,
@@ -832,6 +918,8 @@ srtp_err_status_t srtp_protect(srtp_t ctx,
  *    - srtp_err_status_bad_mki if the MKI in the packet is not a known MKI id
  *    - srtp_err_status_direction_mismatch if the stream is not a receiver
  *                                         stream
+ *    - srtp_err_status_key_expired the selected master key has expired for
+ *      receiving (see srtp_policy_set_key_lifetime()).
  *    - [other]  if there has been an error in the cryptographic mechanisms.
  *
  */
@@ -885,6 +973,9 @@ srtp_err_status_t srtp_stream_add(srtp_t session, const srtp_policy_t policy);
  * The function call srtp_stream_remove(session, ssrc) removes
  * the SRTP stream with the SSRC value ssrc from the SRTP session
  * context given by the argument session.
+ *
+ * See srtp_policy_set_key_lifetime() for the effect of removing the last
+ * stream using a key.
  *
  * @param session is the SRTP session from which the stream
  * will be removed.
@@ -1066,11 +1157,17 @@ void srtp_append_salt_to_key(uint8_t *key,
  * @param mki_index integer value specifying which set of session keys should be
  * used if use_mki was set to true. Otherwise ignored.
  *
+ * Key expiry takes precedence if both the key budget and SRTCP index are
+ * exhausted. Index exhaustion emits no event_key_hard_limit and persists
+ * across rekeying with srtp_update().
+ *
  * @return
  *    - srtp_err_status_ok            if there were no problems.
  *    - srtp_err_status_buffer_small  the srtcp buffer is too small for the
  * SRTCP packet
  *    - srtp_err_status_direction_mismatch the stream is not a sender stream
+ *    - srtp_err_status_key_expired the selected master key has expired for
+ *      sending (see srtp_policy_set_key_lifetime()).
  *    - srtp_err_status_pkt_idx_expired the next SRTCP index exceeds the 31-bit
  * range.
  *    - [other]                  if there was a failure in
@@ -1125,6 +1222,8 @@ srtp_err_status_t srtp_protect_rtcp(srtp_t ctx,
  *                                  id
  *    - srtp_err_status_direction_mismatch if the stream is not a receiver
  *                                         stream
+ *    - srtp_err_status_key_expired the selected master key has expired for
+ *      receiving (see srtp_policy_set_key_lifetime()).
  *    - [other]  if there has been an error in the cryptographic mechanisms.
  *
  */
@@ -1210,24 +1309,17 @@ void *srtp_get_user_data(srtp_t ctx);
  * outside the `data plane', such as SSRC collisions and
  * key expirations.
  *
- * When a key expires or the maximum number of packets has been
- * reached, an SRTP stream will enter an `expired' state in which no
- * more packets can be protected or unprotected.  When this happens,
- * it is likely that you will want to either deallocate the stream
- * (using srtp_stream_remove()), and possibly allocate a new one.
- *
- * When an SRTP stream expires, the other streams in the same session
- * are unaffected, unless key sharing is used by that stream.  In the
- * latter case, all of the streams in the session will expire.
+ * See srtp_policy_set_key_lifetime() for packet accounting, shared expiry
+ * and the timing of key-limit events.
  *
  * Use srtp_event_get_mki() inside the handler to identify the master key.
  */
 typedef enum {
     event_ssrc_collision,    /**< An SSRC collision occurred.           */
-    event_key_soft_limit,    /**< An SRTP stream reached the soft key   */
-                             /**< usage limit and will expire soon.     */
-    event_key_hard_limit,    /**< An SRTP stream reached the hard       */
-                             /**< key usage limit and has expired.      */
+    event_key_soft_limit,    /**< A master key reached a soft packet    */
+                             /**< usage limit.                         */
+    event_key_hard_limit,    /**< A master key reached a hard packet    */
+                             /**< limit and expired in one direction.  */
     event_packet_index_limit /**< An SRTP stream reached the hard       */
                              /**< packet limit (2^48 packets).          */
 } srtp_event_t;
@@ -1257,8 +1349,6 @@ typedef struct srtp_event_data_t {
  * libSRTP.
  *
  * Handlers run synchronously inside libSRTP calls and must return normally.
- * Defer session changes in response to a soft key-limit event until the
- * current call returns, since it may still be processing the packet.
  */
 typedef void(srtp_event_handler_func_t)(srtp_event_data_t *data);
 

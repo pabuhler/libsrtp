@@ -84,6 +84,8 @@ typedef struct srtp_master_key_t {
     size_t salt_len;
     uint8_t mki_id[SRTP_MAX_MKI_LEN];
     size_t mki_id_len;
+    uint64_t rtp_lifetime;
+    uint64_t rtcp_lifetime;
 } srtp_master_key_t;
 
 typedef struct srtp_policy_ctx_t_ {
@@ -136,6 +138,21 @@ static inline bool srtp_policy_is_valid_window_size(size_t window_size)
     return window_size == 0 || (window_size >= 64 && window_size < 0x8000);
 }
 
+static inline uint64_t srtp_default_key_lifetime(void)
+{
+    return (uint64_t)1 << 31;
+}
+
+static inline uint64_t srtp_max_rtp_key_lifetime(void)
+{
+    return (uint64_t)1 << 48;
+}
+
+static inline uint64_t srtp_max_rtcp_key_lifetime(void)
+{
+    return (uint64_t)1 << 31;
+}
+
 /*
  * the following declarations are libSRTP internal functions
  */
@@ -155,6 +172,29 @@ typedef enum direction_t {
     dir_srtp_receiver = 2
 } direction_t;
 
+typedef struct {
+    srtp_key_limit_ctx_t rtp_limit;
+    srtp_key_limit_ctx_t rtcp_limit;
+    bool expired;
+} srtp_key_limit_direction_t;
+
+/*
+ * Streams using the same master key and salt share lifetime accounting.
+ * Derived salts and the master key and salt lengths identify the group.
+ * The group unlinks itself when its last reference is released.
+ */
+typedef struct srtp_key_expiry_group_t {
+    struct srtp_key_expiry_group_t *next;
+    struct srtp_key_expiry_group_t **pprev;
+    size_t ref_count;
+    size_t key_len;
+    size_t salt_len;
+    uint8_t salt[SRTP_AEAD_SALT_LEN];
+    uint8_t c_salt[SRTP_AEAD_SALT_LEN];
+    srtp_key_limit_direction_t send;
+    srtp_key_limit_direction_t receive;
+} srtp_key_expiry_group_t;
+
 /*
  * srtp_session_keys_t will contain the encryption, hmac, salt keys
  * for both SRTP and SRTCP.  The session keys will also contain the
@@ -169,7 +209,7 @@ typedef struct srtp_session_keys_t {
     uint8_t salt[SRTP_AEAD_SALT_LEN];
     uint8_t c_salt[SRTP_AEAD_SALT_LEN];
     uint8_t *mki_id;
-    srtp_key_limit_ctx_t *limit;
+    srtp_key_expiry_group_t *expiry_group; /* NULL for unkeyed streams */
 } srtp_session_keys_t;
 
 /*
@@ -206,6 +246,7 @@ typedef struct srtp_ctx_t_ {
     srtp_stream_list_t stream_list;             /* linked list of streams     */
     struct srtp_stream_ctx_t_ *stream_template; /* act as template for other  */
                                                 /* streams                    */
+    srtp_key_expiry_group_t *expiry_groups;     /* shared key lifetimes      */
     void *user_data;                            /* user custom data           */
 } srtp_ctx_t_;
 
